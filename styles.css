@@ -6,32 +6,30 @@
     box-sizing: border-box;
 }
 
+/* Light: cream paper */
 :root {
     --primary: #9a3412;
-    --primary-ink: #ffffff;
-    --grad: linear-gradient(100deg, #c2410c 0%, #d97706 50%, #be123c 100%);
     --text: #1f1a17;
     --text-light: #6f625a;
     --bg: #f7f2ea;
     --surface: #fbf8f3;
     --border: #e2d8cb;
-    --tint: rgba(194, 65, 12, 0.08);
+    --tint: rgba(154, 52, 18, 0.08);
     --radius: 2px;
     --font-main: "Inter", system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
-    --font-display: "Fraunces", Georgia, "Times New Roman", serif;
+    --font-display: var(--font-main);
     --font-mono: "JetBrains Mono", ui-monospace, Consolas, monospace;
 }
 
+/* Dark (default): neutral ink with an amber accent */
 [data-theme="dark"] {
-    --primary: #fb923c;
-    --primary-ink: #1a120d;
-    --grad: linear-gradient(100deg, #fb923c 0%, #fbbf24 50%, #fb7185 100%);
-    --text: #f4ece2;
-    --text-light: #b4a392;
-    --bg: #15100c;
-    --surface: #1e1712;
-    --border: #3a2d23;
-    --tint: rgba(251, 146, 60, 0.1);
+    --primary: #f0a35e;
+    --text: #ececec;
+    --text-light: #9a9a9a;
+    --bg: #0f0f0f;
+    --surface: #161616;
+    --border: #2a2a2a;
+    --tint: rgba(240, 163, 94, 0.1);
 }
 
 html {
@@ -141,17 +139,16 @@ a:hover {
 
 h1 {
     font-family: var(--font-display);
-    font-weight: 700;
+    font-weight: 600;
     font-size: clamp(2.1rem, 9vw, 3.4rem);
     line-height: 1;
-    letter-spacing: -0.02em;
+    letter-spacing: -0.03em;
     margin-bottom: 0.5rem;
 }
 
 .hero-title {
-    font-family: var(--font-display);
-    font-weight: 500;
-    font-size: 1.05rem;
+    font-weight: 600;
+    font-size: 1rem;
     line-height: 1.35;
 }
 
@@ -253,9 +250,12 @@ body .reveal.in {
     display: flex;
     align-items: baseline;
     gap: 0.6rem;
-    font-family: var(--font-display);
+    font-family: var(--font-mono);
     font-weight: 500;
-    font-size: 1.45rem;
+    font-size: 0.75rem;
+    text-transform: uppercase;
+    letter-spacing: 0.06em;
+    color: var(--text-light);
     margin-bottom: 1rem;
 }
 
@@ -376,8 +376,7 @@ body .reveal.in {
 
 /* Contact */
 .contact p {
-    font-family: var(--font-display);
-    font-size: 1.15rem;
+    font-size: 1rem;
     word-break: break-word;
 }
 
