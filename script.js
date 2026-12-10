@@ -31,14 +31,10 @@
                 el.classList.add('in');
                 observer.unobserve(el);
                 // hand hover transitions back to the normal styles once the fade is done
-                setTimeout(() => {
-                    el.classList.remove('reveal', 'in');
-                    el.style.transitionDelay = '';
-                }, 1000);
+                setTimeout(() => el.classList.remove('reveal', 'in'), 600);
             });
         }, { threshold: 0.1 });
         items.forEach((el) => {
-            el.style.transitionDelay = (Array.from(el.parentElement.children).indexOf(el) % 4) * 60 + 'ms';
             el.classList.add('reveal');
             observer.observe(el);
         });
