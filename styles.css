@@ -189,6 +189,11 @@ h1 {
     color: var(--primary);
 }
 
+/* Only shown when styles fail to load, so plain text reads "Available: Open to..." */
+.status-label .sep {
+    display: none;
+}
+
 /* Buttons */
 .cta {
     display: grid;
