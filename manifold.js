@@ -56,7 +56,7 @@ uniform vec3 uTree;         // where the main tree stands (wide screens move it 
 uniform vec3 uSkyTop, uSkyLow, uInk;
 #if PASS == 2
 uniform sampler2D uScene, uSharp, uHist;   // the room from pass 1: rough, newest sharp, and the sharp frame to reuse
-uniform float uBlend, uHistOk;            // fades in the newest sharp frame; whether there is a sharp frame to reuse
+uniform float uBlend, uHistOk;            // 1: show the newest sharp frame as is; whether there is a sharp frame to reuse
 uniform vec3 uHPos, uHTgt;                // the camera the reused frame was drawn from
 uniform float uHRoll;
 uniform vec2 uRough;                      // rough frame size, to read its depth texel by texel
@@ -725,8 +725,16 @@ void main() { gl_FragColor = vec4(softLook(uSoft, gl_FragCoord.xy / uRes, uSoftR
     const sharpType = warp ? half.HALF_FLOAT_OES : gl.UNSIGNED_BYTE;
     const rough = lite ? makeTarget(gl.LINEAR) : null, sharps = lite ? [makeTarget(gl.NEAREST, sharpType), makeTarget(gl.NEAREST, sharpType)] : null;
     const softFrame = lite ? makeTarget(gl.LINEAR) : null;   // half size, shown while the view moves or sharpens
-    let front = null, prev = null;   // newest finished sharp frame, and the one before it while that fades in
+    let front = null;   // newest finished sharp frame
     let lastCam = null;              // the view of the last frame shown, for motion blur
+    let lastDest = null, destSince = 0;   // where the camera was heading last frame, and since when
+    // Parallax: slide sideways (along the camera's right) and up with the mouse or tilt.
+    const camOf = (s) => {
+        const x = CAM.x - Math.cos(s.yaw) * s.px, z = CAM.z + Math.sin(s.yaw) * s.px, y = CAM.y + s.lift + s.py, cp = Math.cos(s.pitch);
+        return { pos: [x, y, z], tgt: [x + Math.sin(s.yaw) * cp * 20, y + Math.sin(s.pitch) * 20, z + Math.cos(s.yaw) * cp * 20], roll: s.roll };
+    };
+    const sameCam = (a, b) => !!a && !!b && Math.abs(a.roll - b.roll) < 1e-5
+        && [0, 1, 2].every((i) => Math.abs(a.pos[i] - b.pos[i]) < 1e-4 && Math.abs(a.tgt[i] - b.tgt[i]) < 1e-4);
     let stale = lite, band = 0, sharpDone = false, sharpAt = 0, roomTime = 0;   // stale: the rough room needs a redraw
     const FADE = 1000;     // ms for the sharp room to fade in over the soft one
 
@@ -760,7 +768,7 @@ void main() { gl_FragColor = vec4(softLook(uSoft, gl_FragCoord.xy / uRes, uSoftR
         const [w, h] = size(lite ? 1 : scale);
         if (w !== canvas.width || h !== canvas.height) { canvas.width = w; canvas.height = h; }
         if (lite) {
-            if (sizeTarget(sharps[0], w, h) | sizeTarget(sharps[1], w, h)) { band = 0; sharpDone = false; front = prev = null; }
+            if (sizeTarget(sharps[0], w, h) | sizeTarget(sharps[1], w, h)) { band = 0; sharpDone = false; front = null; }
             if (sizeTarget(rough, ...size(scale))) stale = true;
             sizeTarget(softFrame, ...size(0.5));
         }
@@ -791,15 +799,12 @@ void main() { gl_FragColor = vec4(softLook(uSoft, gl_FragCoord.xy / uRes, uSoftR
 
     // Returns true if a heavy pass ran (one that marches the room), 'band' for a sharpening band, else false.
     function draw(moving) {
-        // Parallax: slide sideways (along the camera's right) and up with the mouse or tilt.
-        const x = CAM.x - Math.cos(cur.yaw) * cur.px, z = CAM.z + Math.sin(cur.yaw) * cur.px;
-        const y = CAM.y + cur.lift + cur.py, cp = Math.cos(cur.pitch);
         const [top, low, ink, hue] = palette(cur.pal);
         const time = reduceMotion ? 0 : (performance.now() - t0) / 1000;
         leaves(time);
-        const cam = { pos: [x, y, z], tgt: [x + Math.sin(cur.yaw) * cp * 20, y + Math.sin(cur.pitch) * 20, z + Math.cos(cur.yaw) * cp * 20], roll: cur.roll };
+        const cam = camOf(cur);
         const prevCam = lastCam || cam;
-        let fade = 0, hist = null, softMix = 0;
+        let fade = 0, hist = null, softMix = 0, blend = 0, view = cam;   // view: the camera a pass draws from
         const run = (U, T, rows, tm) => {
             const w = T ? T.w : canvas.width, h = T ? T.h : canvas.height;
             gl.bindFramebuffer(gl.FRAMEBUFFER, T ? T.fbo : null);
@@ -808,10 +813,10 @@ void main() { gl_FragColor = vec4(softLook(uSoft, gl_FragCoord.xy / uRes, uSoftR
             gl.useProgram(U.prog);
             gl.uniform2f(U.uRes, w, h);
             gl.uniform1f(U.uCell, w / canvas.clientWidth);
-            gl.uniform3fv(U.uPos, cam.pos);
+            gl.uniform3fv(U.uPos, view.pos);
             gl.uniform3f(U.uTree, TREE[0], TREE[1], TREE[2]);
-            gl.uniform3fv(U.uTgt, cam.tgt);
-            gl.uniform1f(U.uRoll, cur.roll);
+            gl.uniform3fv(U.uTgt, view.tgt);
+            gl.uniform1f(U.uRoll, view.roll);
             gl.uniform3fv(U.uSkyTop, top);
             gl.uniform3fv(U.uSkyLow, low);
             gl.uniform3fv(U.uInk, ink);
@@ -824,7 +829,7 @@ void main() { gl_FragColor = vec4(softLook(uSoft, gl_FragCoord.xy / uRes, uSoftR
             if (U.uHist) {
                 gl.uniform1i(U.uSharp, 1);
                 gl.uniform1i(U.uHist, 2);
-                gl.uniform1f(U.uBlend, fade);
+                gl.uniform1f(U.uBlend, blend);
                 gl.uniform1f(U.uHistOk, hist ? 1 : 0);
                 gl.uniform2f(U.uRough, rough.w, rough.h);
                 if (hist) {
@@ -838,28 +843,47 @@ void main() { gl_FragColor = vec4(softLook(uSoft, gl_FragCoord.xy / uRes, uSoftR
         };
         let heavy = !roomPass;
         if (roomPass) {
-            if (moving || stale) {
+            // Where the camera will stop, and whether it is landing: within about 10 CSS pixels of there, heading to
+            // a place that has held still for a moment. Then sharpen for that place instead of redrawing the rough room: the reused
+            // sharp frame covers those last pixels, and the new one is ready about when the camera stops.
+            const dest = tiltGoal ? updateTarget(tiltGoal, { ...target }) : target;
+            const destCam = camOf(dest);
+            if (!sameCam(destCam, lastDest)) destSince = performance.now();
+            lastDest = destCam;
+            const steady = performance.now() - destSince > 80;   // not between two scroll events
+            const left = (Math.abs(dest.yaw - cur.yaw) + Math.abs(dest.pitch - cur.pitch) + Math.abs(dest.roll - cur.roll)
+                + (Math.abs(dest.px - cur.px) + Math.abs(dest.py - cur.py) + Math.abs(dest.lift - cur.lift)) / 40) * canvas.clientHeight * 0.6;
+            const landing = moving && warp && steady && left < 10 && Math.abs(dest.pal - cur.pal) < 0.002;
+            if ((moving && !landing) || stale) {
                 // Rough at the sharp frame's room time, so the two match where they meet.
                 run(roomPass, rough, null, roomTime);
-                if (moving) { band = 0; sharpDone = false; prev = null; }
+                if (moving && !landing) { band = 0; sharpDone = false; }
                 stale = false;
                 heavy = true;
-            } else if (!sharpDone) {
-                // Still: sharpen a band at a time into the spare frame, each band costing about a rough frame,
-                // but no less than a tenth of the screen: the view is still, so slower frames don't show.
+            } else {
                 const back = sharps[front === sharps[0] ? 1 : 0];
-                if (band === 0) { roomTime = time; back.cam = cam; }
-                const rows = Math.max(8, Math.ceil(Math.max(rough.w * rough.h, 0.1 * back.w * back.h) / back.w));
-                run(roomPass, back, [band, rows], roomTime);
-                band += rows;
-                sharpDone = band >= back.h;
-                if (sharpDone) { prev = front; front = back; sharpAt = performance.now(); }
-                heavy = 'band';   // a room pass, but not one the resolution tuning should judge
+                // The finished or half-done frame is for another place: start over.
+                if (sharpDone ? !sameCam(front.cam, destCam) : band > 0 && !sameCam(back.cam, destCam)) { band = 0; sharpDone = false; }
+                if (!sharpDone) {
+                    // Sharpen a band at a time into the spare frame, each band costing about a rough frame, but no
+                    // less than a tenth of the screen: the view is (nearly) still, so slower frames don't show.
+                    if (band === 0) { roomTime = time; back.cam = destCam; }
+                    const rows = Math.max(8, Math.ceil(Math.max(rough.w * rough.h, 0.1 * back.w * back.h) / back.w));
+                    view = destCam;
+                    run(roomPass, back, [band, rows], roomTime);
+                    view = cam;
+                    band += rows;
+                    sharpDone = band >= back.h;
+                    if (sharpDone) { front = back; sharpAt = performance.now(); }
+                    heavy = 'band';   // a room pass, but not one the resolution tuning should judge
+                }
             }
-            // Fade in a finished frame over the previous one warped to this view; once it is in, show it as is.
+            // Soft frames warp the newest sharp frame to the view. A finished one shows as is (warped while the
+            // camera finishes landing on it), fading in from the last soft frame.
             const f = Math.min(1, (performance.now() - sharpAt) / FADE);
             fade = sharpDone && front ? f * f * (3 - 2 * f) : 0;
-            hist = !warp ? null : sharpDone ? (f < 1 ? prev : null) : front;
+            hist = !warp ? null : !sharpDone || moving ? front : null;
+            blend = sharpDone && !hist ? 1 : 0;
             gl.activeTexture(gl.TEXTURE2);
             gl.bindTexture(gl.TEXTURE_2D, hist ? hist.tex : rough.tex);
             gl.activeTexture(gl.TEXTURE1);
@@ -941,7 +965,7 @@ void main() { gl_FragColor = vec4(softLook(uSoft, gl_FragCoord.xy / uRes, uSoftR
     }
     function kick() { if (!raf) raf = requestAnimationFrame(frame); }
 
-    function updateTarget() {
+    function updateTarget(l = look, s = target) {
         // Scrolling rises and tips the view down toward the floor; mouse or tilt looks around.
         // Measured against the canvas, not innerHeight: a phone's address bar would shift the camera.
         const progress = Math.min(1, window.scrollY / Math.max(1, document.documentElement.scrollHeight - canvas.clientHeight));
@@ -958,11 +982,12 @@ void main() { gl_FragColor = vec4(softLook(uSoft, gl_FragCoord.xy / uRes, uSoftR
         // left edge of the centered panels and balances the hanging tree on the right.
         TREE[0] = -50 * wide;
         TREE[2] = 37 * wide;
-        target.yaw = -2.70 + wide * 0.195 - narrow * 0.03 - portrait * 0.05 - look.x * 0.3;
-        target.pitch = 0.36 - wide * 0.12 + narrow * 0.09 - progress * 0.3 + look.y * 0.15;
-        target.lift = progress * 64;
-        target.px = look.x * 10;
-        target.py = look.y * 6;
+        s.yaw = -2.70 + wide * 0.195 - narrow * 0.03 - portrait * 0.05 - l.x * 0.3;
+        s.pitch = 0.36 - wide * 0.12 + narrow * 0.09 - progress * 0.3 + l.y * 0.15;
+        s.lift = progress * 64;
+        s.px = l.x * 10;
+        s.py = l.y * 6;
+        return s;
     }
 
     const motionBtn = document.querySelector('.motion');
