@@ -35,8 +35,11 @@ uniform float uRoll, uHue, uTime, uCell;   // uCell: render pixels per CSS pixel
 uniform vec3 uTree;         // where the main tree stands (wide screens move it toward the window)
 uniform vec3 uSkyTop, uSkyLow, uInk;
 #if PASS == 2
-uniform sampler2D uScene, uSharp;   // the room from pass 1, rough and full size: color / 2, and distance / 600 in alpha
-uniform float uBlend;               // fades from the rough room to the sharp one once it is ready
+uniform sampler2D uScene, uSharp, uHist;   // the room from pass 1: rough, newest sharp, and the sharp frame to reuse
+uniform float uBlend, uHistOk;            // fades in the newest sharp frame; whether there is a sharp frame to reuse
+uniform vec3 uHPos, uHTgt;                // the camera the reused frame was drawn from
+uniform float uHRoll;
+uniform vec2 uRough;                      // rough frame size, to read its depth texel by texel
 #endif
 
 #define STEPS ${STEPS}
@@ -358,6 +361,29 @@ vec3 sky(vec3 rd) {
 float bayer2(vec2 a) { a = floor(a); return fract(a.x * 0.5 + a.y * a.y * 0.75); }
 float bayer8(vec2 a) { return (bayer2(0.25 * a) * 0.25 + bayer2(0.5 * a)) * 0.25 + bayer2(a); }
 
+// Distance in 8 bits as 40 / (t + 40): even steps in parallax, so a frame warped to a nearby view stays exact.
+float packT(float t) { return t < FAR - 1.0 ? 40.0 / (t + 40.0) : 0.0; }
+float unpackT(float a) { return a < 0.002 ? 1e5 : 40.0 / a - 40.0; }
+
+void basis(vec3 pos, vec3 tgt, float roll, out vec3 fw, out vec3 r2, out vec3 u2) {
+    fw = normalize(tgt - pos);
+    vec3 rt = normalize(cross(fw, vec3(0.0, 1.0, 0.0)));
+    vec3 up = cross(rt, fw);
+    r2 = rt * cos(roll) + up * sin(roll);
+    u2 = up * cos(roll) - rt * sin(roll);
+}
+// Pixel where direction d (from a camera) lands, and the ray through a pixel: main()'s lens, both ways.
+vec2 toPixel(vec3 d, vec3 fw, vec3 r2, vec3 u2) {
+    float scr = min(uRes.y, max(uRes.x, uRes.y * 0.75));
+    vec2 lens = vec2(dot(d, r2), dot(d, u2)) * FOCAL / max(dot(d, fw), 1e-4);
+    return (lens - vec2(0.1 * uRes.x / scr, 0.0)) * scr + 0.5 * uRes;
+}
+vec3 toRay(vec2 p, vec3 fw, vec3 r2, vec3 u2) {
+    float scr = min(uRes.y, max(uRes.x, uRes.y * 0.75));
+    vec2 lens = (p - 0.5 * uRes) / scr + vec2(0.1 * uRes.x / scr, 0.0);
+    return normalize(lens.x * r2 + lens.y * u2 + FOCAL * fw);
+}
+
 void main() {
     // Portrait screens get a wider horizontal view so the scene still fits.
     float scr = min(uRes.y, max(uRes.x, uRes.y * 0.75));
@@ -483,12 +509,42 @@ void main() {
     col += sunC * shaft * (0.3 + 0.7 * pow(max(dot(rd, SUN), 0.0), 6.0)) * (t > tExit ? 0.3 : 1.1);
 #else
     vec2 suv = gl_FragCoord.xy / uRes;
-    vec4 sc = mix(texture2D(uScene, suv), texture2D(uSharp, suv), uBlend);
+    vec4 sc = texture2D(uScene, suv);
+    // While the view moves, reuse the last sharp frame: follow this pixel's ray to the surface that frame
+    // saw, and keep its color if that surface lands back on this pixel and nothing nearer hides it.
+    if (uHistOk > 0.5) {
+        vec3 hf, hr, hu;
+        basis(uHPos, uHTgt, uHRoll, hf, hr, hu);
+        // Start from the nearest and the farthest surface the rough frame sees around here, nearer first:
+        // its blurred depth at an edge would match neither side.
+        vec2 c = (floor(suv * uRough - 0.5) + 0.5) / uRough, e = 1.0 / uRough;
+        float a0 = texture2D(uScene, c).a, a1 = texture2D(uScene, c + vec2(e.x, 0.0)).a;
+        float a2 = texture2D(uScene, c + vec2(0.0, e.y)).a, a3 = texture2D(uScene, c + e).a;
+        float tNear = unpackT(max(max(a0, a1), max(a2, a3))), tFar = unpackT(min(min(a0, a1), min(a2, a3)));
+        for (int s = 0; s < 2; s++) {
+            float tc = s == 0 ? tNear : tFar;
+            vec3 X = ro;
+            vec4 hc = sc;
+            bool inside = true;
+            for (int k = 0; k < 2; k++) {
+                vec3 d = ro + rd * tc - uHPos;
+                vec2 hp = toPixel(d, hf, hr, hu);
+                inside = inside && dot(d, hf) > 0.0 && hp.x > 0.0 && hp.y > 0.0 && hp.x < uRes.x && hp.y < uRes.y;
+                hc = texture2D(uHist, hp / uRes);
+                X = uHPos + toRay(hp, hf, hr, hu) * unpackT(hc.a);
+                tc = max(dot(X - ro, rd), 0.0);
+            }
+            vec2 back = toPixel(X - ro, fw, r2, u2);
+            if (inside && dot(X - ro, fw) > 0.0 && length(back - gl_FragCoord.xy) < 1.5 * max(uCell, 1.0)
+                && tc < tFar * 1.15 + 3.0) { sc = hc; break; }
+        }
+    }
+    sc = mix(sc, texture2D(uSharp, suv), uBlend);
     vec3 col = sc.rgb * 2.0;
-    float t = sc.a > 0.99 ? FAR : sc.a * 600.0;
+    float t = unpackT(sc.a);
 #endif
 #if PASS == 1
-    gl_FragColor = vec4(col * 0.5, min(t, 600.0) / 600.0);
+    gl_FragColor = vec4(col * 0.5, packT(t));
 #else
     // Leaves fall upward: tiny cubes drift up through the room toward the ceiling. Each is an exact
     // ray-box hit in its own turning frame; its thin-film color shifts as it turns, it glints
@@ -556,7 +612,7 @@ void main() {
         gl.linkProgram(prog);
         if (!gl.getProgramParameter(prog, gl.LINK_STATUS)) throw new Error(gl.getProgramInfoLog(prog));
         const U = { prog };
-        ['uRes', 'uCell', 'uTree', 'uPos', 'uTgt', 'uRoll', 'uHue', 'uTime', 'uSkyTop', 'uSkyLow', 'uInk', 'uLeafA', 'uLeafB', 'uSharp', 'uBlend'].forEach((n) => { U[n] = gl.getUniformLocation(prog, n); });
+        ['uRes', 'uCell', 'uTree', 'uPos', 'uTgt', 'uRoll', 'uHue', 'uTime', 'uSkyTop', 'uSkyLow', 'uInk', 'uLeafA', 'uLeafB', 'uSharp', 'uBlend', 'uHist', 'uHistOk', 'uHPos', 'uHTgt', 'uHRoll', 'uRough'].forEach((n) => { U[n] = gl.getUniformLocation(prog, n); });
         return U;
     }
     let roomPass = null, finishPass;
@@ -575,8 +631,9 @@ void main() {
     gl.enableVertexAttribArray(0);
     gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 0, 0);
 
-    // Phones keep the room in textures: a rough one that follows the camera while it moves, and a
-    // full-resolution one, filled in a band at a time once it stops, shown when complete.
+    // Phones keep the room in textures: a rough one that follows the camera while it moves, and two
+    // full-resolution ones, each filled a band at a time once the view stops. The newest finished one
+    // is shown while still, and warped to the moving view (with the rough one filling gaps) while not.
     function makeTarget(filter) {
         const T = { tex: gl.createTexture(), fbo: gl.createFramebuffer(), w: 0, h: 0 };
         gl.bindTexture(gl.TEXTURE_2D, T.tex);
@@ -595,7 +652,8 @@ void main() {
         gl.bindFramebuffer(gl.FRAMEBUFFER, null);
         return true;
     }
-    const rough = lite ? makeTarget(gl.LINEAR) : null, sharp = lite ? makeTarget(gl.NEAREST) : null;
+    const rough = lite ? makeTarget(gl.LINEAR) : null, sharps = lite ? [makeTarget(gl.NEAREST), makeTarget(gl.NEAREST)] : null;
+    let front = null, prev = null;   // newest finished sharp frame, and the one before it while that fades in
     let stale = lite, band = 0, sharpDone = false, sharpAt = 0, roomTime = 0;   // stale: the rough room needs a redraw
     const FADE = 500;      // ms for the sharp room to fade in over the rough one
 
@@ -625,7 +683,7 @@ void main() {
         const [w, h] = size(lite ? 1 : scale);
         if (w !== canvas.width || h !== canvas.height) { canvas.width = w; canvas.height = h; }
         if (lite) {
-            if (sizeTarget(sharp, w, h)) { band = 0; sharpDone = false; }
+            if (sizeTarget(sharps[0], w, h) | sizeTarget(sharps[1], w, h)) { band = 0; sharpDone = false; front = prev = null; }
             if (sizeTarget(rough, ...size(scale))) stale = true;
         }
     }
@@ -661,6 +719,8 @@ void main() {
         const [top, low, ink, hue] = palette(cur.pal);
         const time = reduceMotion ? 0 : (performance.now() - t0) / 1000;
         leaves(time);
+        const cam = { pos: [x, y, z], tgt: [x + Math.sin(cur.yaw) * cp * 20, y + Math.sin(cur.pitch) * 20, z + Math.cos(cur.yaw) * cp * 20], roll: cur.roll };
+        let fade = 0, hist = null;
         const run = (U, T, rows, tm) => {
             const w = T ? T.w : canvas.width, h = T ? T.h : canvas.height;
             gl.bindFramebuffer(gl.FRAMEBUFFER, T ? T.fbo : null);
@@ -669,9 +729,9 @@ void main() {
             gl.useProgram(U.prog);
             gl.uniform2f(U.uRes, w, h);
             gl.uniform1f(U.uCell, w / canvas.clientWidth);
-            gl.uniform3f(U.uPos, x, y, z);
+            gl.uniform3fv(U.uPos, cam.pos);
             gl.uniform3f(U.uTree, TREE[0], TREE[1], TREE[2]);
-            gl.uniform3f(U.uTgt, x + Math.sin(cur.yaw) * cp * 20, y + Math.sin(cur.pitch) * 20, z + Math.cos(cur.yaw) * cp * 20);
+            gl.uniform3fv(U.uTgt, cam.tgt);
             gl.uniform1f(U.uRoll, cur.roll);
             gl.uniform3fv(U.uSkyTop, top);
             gl.uniform3fv(U.uSkyLow, low);
@@ -679,10 +739,17 @@ void main() {
             gl.uniform1f(U.uHue, hue[0]);
             gl.uniform1f(U.uTime, tm);
             if (U.uLeafA) { gl.uniform4fv(U.uLeafA, leafA); gl.uniform4fv(U.uLeafB, leafB); }
-            if (U.uSharp) {
-                const k = sharpDone ? Math.min(1, (performance.now() - sharpAt) / FADE) : 0;
+            if (U.uHist) {
                 gl.uniform1i(U.uSharp, 1);
-                gl.uniform1f(U.uBlend, k * k * (3 - 2 * k));
+                gl.uniform1i(U.uHist, 2);
+                gl.uniform1f(U.uBlend, fade);
+                gl.uniform1f(U.uHistOk, hist ? 1 : 0);
+                gl.uniform2f(U.uRough, rough.w, rough.h);
+                if (hist) {
+                    gl.uniform3fv(U.uHPos, hist.cam.pos);
+                    gl.uniform3fv(U.uHTgt, hist.cam.tgt);
+                    gl.uniform1f(U.uHRoll, hist.cam.roll);
+                }
             }
             gl.drawArrays(gl.TRIANGLES, 0, 3);
             if (rows) gl.disable(gl.SCISSOR_TEST);
@@ -690,22 +757,30 @@ void main() {
         let heavy = !roomPass;
         if (roomPass) {
             if (moving || stale) {
-                run(roomPass, rough, null, time);
-                if (moving) { band = 0; sharpDone = false; }
+                // Rough at the sharp frame's room time, so the two match where they meet.
+                run(roomPass, rough, null, roomTime);
+                if (moving) { band = 0; sharpDone = false; prev = null; }
                 stale = false;
                 heavy = true;
             } else if (!sharpDone) {
-                // Still: sharpen a band at a time, each costing about what a rough frame does.
-                if (band === 0) roomTime = time;
-                const rows = Math.max(8, Math.ceil(rough.w * rough.h / sharp.w));
-                run(roomPass, sharp, [band, rows], roomTime);
+                // Still: sharpen a band at a time into the spare frame, each band costing about a rough frame.
+                const back = sharps[front === sharps[0] ? 1 : 0];
+                if (band === 0) { roomTime = time; back.cam = cam; }
+                const rows = Math.max(8, Math.ceil(rough.w * rough.h / back.w));
+                run(roomPass, back, [band, rows], roomTime);
                 band += rows;
-                sharpDone = band >= sharp.h;
-                if (sharpDone) sharpAt = performance.now();
+                sharpDone = band >= back.h;
+                if (sharpDone) { prev = front; front = back; sharpAt = performance.now(); }
                 heavy = true;
             }
+            // Fade in a finished frame over the previous one warped to this view; once it is in, show it as is.
+            const f = Math.min(1, (performance.now() - sharpAt) / FADE);
+            fade = sharpDone && front ? f * f * (3 - 2 * f) : 0;
+            hist = sharpDone ? (f < 1 ? prev : null) : front;
+            gl.activeTexture(gl.TEXTURE2);
+            gl.bindTexture(gl.TEXTURE_2D, hist ? hist.tex : rough.tex);
             gl.activeTexture(gl.TEXTURE1);
-            gl.bindTexture(gl.TEXTURE_2D, sharp.tex);
+            gl.bindTexture(gl.TEXTURE_2D, front ? front.tex : rough.tex);
             gl.activeTexture(gl.TEXTURE0);
             gl.bindTexture(gl.TEXTURE_2D, rough.tex);
         }
@@ -802,8 +877,8 @@ void main() {
             if (motionBtn && !reduceMotion) motionBtn.hidden = true;
         }
         const next = { x: -follow('g', e.gamma), y: follow('b', e.beta) };
-        // Ignore hand tremor (about a degree): every change moves the camera and redraws the room.
-        if (Math.abs(next.x - look.x) < 0.04 && Math.abs(next.y - look.y) < 0.04) return;
+        // Ignore changes under about 3 degrees: hand tremor would keep moving the camera and redrawing the room.
+        if (Math.abs(next.x - look.x) < 3 / RANGE && Math.abs(next.y - look.y) < 3 / RANGE) return;
         look = next;
         updateTarget();
         kick();
