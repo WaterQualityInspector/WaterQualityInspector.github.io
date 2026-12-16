@@ -11,7 +11,10 @@
         return;
     }
 
-    const reduceMotion = matchMedia('(prefers-reduced-motion: reduce)').matches;
+    // Reduced motion is the default where the system asks for it; the Motion button turns it back on (remembered).
+    let motionOn = false;
+    try { motionOn = localStorage.getItem('motion') === 'on'; } catch (e) {}
+    let reduceMotion = matchMedia('(prefers-reduced-motion: reduce)').matches && !motionOn;
     const coarse = matchMedia('(pointer: coarse)').matches;
     // Phones and tablets: fewer steps, samples and leaves, a lower resolution and half the frame rate.
     const lite = coarse;
@@ -776,42 +779,49 @@ void main() {
         target.py = look.y * 6;
     }
 
-    if (!reduceMotion) {
+    const motionBtn = document.querySelector('.motion');
+    const DOE = window.DeviceOrientationEvent;
+    const askTilt = coarse && DOE && typeof DOE.requestPermission === 'function';   // iOS: tilt needs a tap
+
+    // Device tilt: relative to how the phone was held when tilt started.
+    let base = null;
+    const onTilt = (e) => {
+        if (e.beta == null || e.gamma == null) return;
+        if (!base) {
+            base = { b: e.beta, g: e.gamma };
+            if (motionBtn && !reduceMotion) motionBtn.hidden = true;
+        }
+        const clamp = (v) => Math.max(-1, Math.min(1, v));
+        const next = { x: clamp((e.gamma - base.g) / 25), y: clamp(-(e.beta - base.b) / 25) };
+        // Ignore hand tremor (about a degree): every change moves the camera and redraws the room.
+        if (Math.abs(next.x - look.x) < 0.04 && Math.abs(next.y - look.y) < 0.04) return;
+        look = next;
+        updateTarget();
+        kick();
+    };
+    function startMotion() {
         window.addEventListener('pointermove', (e) => {
             if (e.pointerType !== 'mouse') return;
             look = { x: e.clientX / innerWidth * 2 - 1, y: -(e.clientY / innerHeight * 2 - 1) };
             updateTarget();
             kick();
         }, { passive: true });
-
-        // Device tilt: relative to how the phone was held when tilt started.
-        let base = null;
-        const onTilt = (e) => {
-            if (e.beta == null || e.gamma == null) return;
-            if (!base) {
-                base = { b: e.beta, g: e.gamma };
-                if (motionBtn) motionBtn.hidden = true;
+        if (DOE && coarse) window.addEventListener('deviceorientation', onTilt);
+    }
+    if (!reduceMotion) startMotion();
+    if (motionBtn && (reduceMotion || askTilt)) {
+        motionBtn.hidden = false;
+        motionBtn.addEventListener('click', () => {
+            if (askTilt) DOE.requestPermission().then((state) => { if (state === 'granted') motionBtn.hidden = true; }).catch(() => {});
+            else motionBtn.hidden = true;
+            if (reduceMotion) {
+                reduceMotion = false;
+                ambient = true;
+                try { localStorage.setItem('motion', 'on'); } catch (e) {}
+                startMotion();
+                kick();
             }
-            const clamp = (v) => Math.max(-1, Math.min(1, v));
-            const next = { x: clamp((e.gamma - base.g) / 25), y: clamp(-(e.beta - base.b) / 25) };
-            // Ignore hand tremor (about a degree): every change moves the camera and redraws the room.
-            if (Math.abs(next.x - look.x) < 0.04 && Math.abs(next.y - look.y) < 0.04) return;
-            look = next;
-            updateTarget();
-            kick();
-        };
-        const motionBtn = document.querySelector('.motion');
-        const DOE = window.DeviceOrientationEvent;
-        if (DOE && coarse) {
-            window.addEventListener('deviceorientation', onTilt);
-            // Some browsers (iOS) need a tap to allow tilt; the button hides once tilt data arrives.
-            if (motionBtn && typeof DOE.requestPermission === 'function') {
-                motionBtn.hidden = false;
-                motionBtn.addEventListener('click', () => {
-                    DOE.requestPermission().then((state) => { if (state === 'granted') motionBtn.hidden = true; }).catch(() => {});
-                });
-            }
-        }
+        });
     }
 
     window.addEventListener('scroll', () => { updateTarget(); kick(); }, { passive: true });
