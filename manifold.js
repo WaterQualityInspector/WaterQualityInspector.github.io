@@ -57,6 +57,7 @@ uniform vec3 uSkyTop, uSkyLow, uInk;
 #if PASS == 2
 uniform sampler2D uScene, uSharp, uHist;   // the room from pass 1: rough, newest sharp, and the sharp frame to reuse
 uniform float uBlend, uHistOk;            // 1: show the newest sharp frame as is; whether there is a sharp frame to reuse
+uniform float uHistFade;                  // how far the reused frame has faded into the live rough room's colors
 uniform vec3 uHPos, uHTgt;                // the camera the reused frame was drawn from
 uniform float uHRoll;
 uniform vec2 uRough;                      // rough frame size, to read its depth texel by texel
@@ -563,7 +564,7 @@ void main() {
             }
             vec2 back = toPixel(X - ro, fw, r2, u2);
             if (inside && dot(X - ro, fw) > 0.0 && length(back - gl_FragCoord.xy) < 1.5 * max(uCell, 1.0)
-                && tc < tFar * 1.15 + 3.0) { sc = hc; break; }
+                && tc < tFar * 1.15 + 3.0) { sc = vec4(mix(hc.rgb, sc.rgb, uHistFade), hc.a); break; }
         }
     }
     sc = mix(sc, texture2D(uSharp, suv), uBlend);
@@ -670,7 +671,7 @@ void main() { gl_FragColor = vec4(softLook(uSoft, gl_FragCoord.xy / uRes, uSoftR
         gl.linkProgram(prog);
         if (!gl.getProgramParameter(prog, gl.LINK_STATUS)) throw new Error(gl.getProgramInfoLog(prog));
         const U = { prog };
-        ['uRes', 'uCell', 'uTree', 'uPos', 'uTgt', 'uRoll', 'uHue', 'uTime', 'uSkyTop', 'uSkyLow', 'uInk', 'uLeafA', 'uLeafB', 'uSharp', 'uBlend', 'uHist', 'uHistOk', 'uHPos', 'uHTgt', 'uHRoll', 'uRough', 'uPPos', 'uPTgt', 'uPRoll', 'uSoft', 'uSoftRes', 'uSoftMix', 'uDither'].forEach((n) => { U[n] = gl.getUniformLocation(prog, n); });
+        ['uRes', 'uCell', 'uTree', 'uPos', 'uTgt', 'uRoll', 'uHue', 'uTime', 'uSkyTop', 'uSkyLow', 'uInk', 'uLeafA', 'uLeafB', 'uSharp', 'uBlend', 'uHist', 'uHistOk', 'uHistFade', 'uHPos', 'uHTgt', 'uHRoll', 'uRough', 'uPPos', 'uPTgt', 'uPRoll', 'uSoft', 'uSoftRes', 'uSoftMix', 'uDither'].forEach((n) => { U[n] = gl.getUniformLocation(prog, n); });
         return U;
     }
     let roomPass = null, finishPass, blitPass = null;
@@ -734,6 +735,12 @@ void main() { gl_FragColor = vec4(softLook(uSoft, gl_FragCoord.xy / uRes, uSoftR
     const camOf = (s) => {
         const x = CAM.x - Math.cos(s.yaw) * s.px, z = CAM.z + Math.sin(s.yaw) * s.px, y = CAM.y + s.lift + s.py, cp = Math.cos(s.pitch);
         return { pos: [x, y, z], tgt: [x + Math.sin(s.yaw) * cp * 20, y + Math.sin(s.pitch) * 20, z + Math.cos(s.yaw) * cp * 20], roll: s.roll };
+    };
+    // About how far the view shifts on screen between two cameras, in CSS px: turn, plus move as in `left` below.
+    const camPx = (a, b) => {
+        const turn = Math.hypot(...[0, 1, 2].map((i) => (a.tgt[i] - a.pos[i]) - (b.tgt[i] - b.pos[i]))) / 20;
+        const move = Math.hypot(...[0, 1, 2].map((i) => a.pos[i] - b.pos[i])) / 40;
+        return (turn + move + Math.abs(a.roll - b.roll)) * canvas.clientHeight * 0.6;
     };
     const sameCam = (a, b) => !!a && !!b && Math.abs(a.roll - b.roll) < 1e-5
         && [0, 1, 2].every((i) => Math.abs(a.pos[i] - b.pos[i]) < 1e-4 && Math.abs(a.tgt[i] - b.tgt[i]) < 1e-4);
@@ -810,7 +817,7 @@ void main() { gl_FragColor = vec4(softLook(uSoft, gl_FragCoord.xy / uRes, uSoftR
         leaves(time);
         const cam = camOf(cur);
         const prevCam = lastCam || cam;
-        let fade = 0, hist = null, softMix = 0, blend = 0, view = cam, shown = false;   // view: the camera a pass draws from
+        let fade = 0, hist = null, histFade = 0, softMix = 0, blend = 0, view = cam, shown = false;   // view: the camera a pass draws from
         const run = (U, T, rows, tm) => {
             const w = T ? T.w : canvas.width, h = T ? T.h : canvas.height;
             gl.bindFramebuffer(gl.FRAMEBUFFER, T ? T.fbo : null);
@@ -837,6 +844,7 @@ void main() { gl_FragColor = vec4(softLook(uSoft, gl_FragCoord.xy / uRes, uSoftR
                 gl.uniform1i(U.uHist, 2);
                 gl.uniform1f(U.uBlend, blend);
                 gl.uniform1f(U.uHistOk, hist ? 1 : 0);
+                gl.uniform1f(U.uHistFade, histFade);
                 gl.uniform2f(U.uRough, rough.w, rough.h);
                 if (hist) {
                     gl.uniform3fv(U.uHPos, hist.cam.pos);
@@ -894,6 +902,13 @@ void main() { gl_FragColor = vec4(softLook(uSoft, gl_FragCoord.xy / uRes, uSoftR
             const f = Math.min(1, (performance.now() - sharpAt) / FADE);
             fade = shown ? f * f * (3 - 2 * f) : 0;
             hist = warp && !shown ? front : null;
+            // The reused frame keeps the colors of where it was drawn, and the iridescence changes with the angle: fade
+            // it out from 8 to 60 CSS px away, into the live rough room, so the new sharp frame fades in over the right colors.
+            if (hist) {
+                const u = Math.min(1, Math.max(0, (camPx(hist.cam, cam) - 8) / 52));
+                histFade = u * u * (3 - 2 * u);
+                if (histFade === 1) hist = null;   // all rough: skip the reuse
+            }
             blend = shown ? 1 : 0;
             gl.activeTexture(gl.TEXTURE2);
             gl.bindTexture(gl.TEXTURE_2D, hist ? hist.tex : rough.tex);
