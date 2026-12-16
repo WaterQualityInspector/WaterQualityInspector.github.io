@@ -783,16 +783,22 @@ void main() {
     const DOE = window.DeviceOrientationEvent;
     const askTilt = coarse && DOE && typeof DOE.requestPermission === 'function';   // iOS: tilt needs a tap
 
-    // Device tilt: relative to how the phone was held when tilt started.
+    // Device tilt, like a camera gimbal: relative to a center that starts where the phone was held,
+    // and that the phone drags along once it turns past the range, so turning back moves the view at once.
+    const RANGE = 25;   // degrees of tilt for the full look
     let base = null;
+    const follow = (k, v) => {
+        const d = v - base[k];
+        if (Math.abs(d) > RANGE) base[k] += d - Math.sign(d) * RANGE;
+        return (v - base[k]) / RANGE;
+    };
     const onTilt = (e) => {
         if (e.beta == null || e.gamma == null) return;
         if (!base) {
             base = { b: e.beta, g: e.gamma };
             if (motionBtn && !reduceMotion) motionBtn.hidden = true;
         }
-        const clamp = (v) => Math.max(-1, Math.min(1, v));
-        const next = { x: clamp((e.gamma - base.g) / 25), y: clamp(-(e.beta - base.b) / 25) };
+        const next = { x: -follow('g', e.gamma), y: follow('b', e.beta) };
         // Ignore hand tremor (about a degree): every change moves the camera and redraws the room.
         if (Math.abs(next.x - look.x) < 0.04 && Math.abs(next.y - look.y) < 0.04) return;
         look = next;
