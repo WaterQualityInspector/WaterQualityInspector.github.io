@@ -38,6 +38,7 @@ body {
     inset: 0;
     width: 100vw;
     height: 100vh;
+    height: 100lvh;     /* the tallest viewport: the canvas keeps its size as a phone's address bar slides */
     z-index: -1;
     display: block;
 }

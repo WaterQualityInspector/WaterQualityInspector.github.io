@@ -29,7 +29,8 @@ uniform float uRoll, uHue, uTime, uCell;   // uCell: render pixels per CSS pixel
 uniform vec3 uTree;         // where the main tree stands (wide screens move it toward the window)
 uniform vec3 uSkyTop, uSkyLow, uInk;
 #if PASS == 2
-uniform sampler2D uScene;   // the room from pass 1: color / 2, and distance / 600 in alpha
+uniform sampler2D uScene, uSharp;   // the room from pass 1, rough and full size: color / 2, and distance / 600 in alpha
+uniform float uBlend;               // fades from the rough room to the sharp one once it is ready
 #endif
 
 #define STEPS ${STEPS}
@@ -475,7 +476,8 @@ void main() {
     shaft *= (1.0 - exp(-tIn * 0.003)) / float(SHAFTS);
     col += sunC * shaft * (0.3 + 0.7 * pow(max(dot(rd, SUN), 0.0), 6.0)) * (t > tExit ? 0.3 : 1.1);
 #else
-    vec4 sc = texture2D(uScene, gl_FragCoord.xy / uRes);
+    vec2 suv = gl_FragCoord.xy / uRes;
+    vec4 sc = mix(texture2D(uScene, suv), texture2D(uSharp, suv), uBlend);
     vec3 col = sc.rgb * 2.0;
     float t = sc.a > 0.99 ? FAR : sc.a * 600.0;
 #endif
@@ -548,7 +550,7 @@ void main() {
         gl.linkProgram(prog);
         if (!gl.getProgramParameter(prog, gl.LINK_STATUS)) throw new Error(gl.getProgramInfoLog(prog));
         const U = { prog };
-        ['uRes', 'uCell', 'uTree', 'uPos', 'uTgt', 'uRoll', 'uHue', 'uTime', 'uSkyTop', 'uSkyLow', 'uInk', 'uLeafA', 'uLeafB'].forEach((n) => { U[n] = gl.getUniformLocation(prog, n); });
+        ['uRes', 'uCell', 'uTree', 'uPos', 'uTgt', 'uRoll', 'uHue', 'uTime', 'uSkyTop', 'uSkyLow', 'uInk', 'uLeafA', 'uLeafB', 'uSharp', 'uBlend'].forEach((n) => { U[n] = gl.getUniformLocation(prog, n); });
         return U;
     }
     let roomPass = null, finishPass;
@@ -588,7 +590,8 @@ void main() {
         return true;
     }
     const rough = lite ? makeTarget(gl.LINEAR) : null, sharp = lite ? makeTarget(gl.NEAREST) : null;
-    let stale = lite, band = 0, sharpDone = false, roomTime = 0;   // stale: the rough room needs a redraw
+    let stale = lite, band = 0, sharpDone = false, sharpAt = 0, roomTime = 0;   // stale: the rough room needs a redraw
+    const FADE = 500;      // ms for the sharp room to fade in over the rough one
 
     // One palette per gravity direction: sky top, sky low, ink, canopy hue shift.
     const hex = (h) => [1, 3, 5].map((i) => parseInt(h.slice(i, i + 2), 16) / 255);
@@ -670,6 +673,11 @@ void main() {
             gl.uniform1f(U.uHue, hue[0]);
             gl.uniform1f(U.uTime, tm);
             if (U.uLeafA) { gl.uniform4fv(U.uLeafA, leafA); gl.uniform4fv(U.uLeafB, leafB); }
+            if (U.uSharp) {
+                const k = sharpDone ? Math.min(1, (performance.now() - sharpAt) / FADE) : 0;
+                gl.uniform1i(U.uSharp, 1);
+                gl.uniform1f(U.uBlend, k * k * (3 - 2 * k));
+            }
             gl.drawArrays(gl.TRIANGLES, 0, 3);
             if (rows) gl.disable(gl.SCISSOR_TEST);
         };
@@ -687,9 +695,13 @@ void main() {
                 run(roomPass, sharp, [band, rows], roomTime);
                 band += rows;
                 sharpDone = band >= sharp.h;
+                if (sharpDone) sharpAt = performance.now();
                 heavy = true;
             }
-            gl.bindTexture(gl.TEXTURE_2D, sharpDone ? sharp.tex : rough.tex);
+            gl.activeTexture(gl.TEXTURE1);
+            gl.bindTexture(gl.TEXTURE_2D, sharp.tex);
+            gl.activeTexture(gl.TEXTURE0);
+            gl.bindTexture(gl.TEXTURE_2D, rough.tex);
         }
         run(finishPass, null, null, time);
         return heavy;
@@ -728,7 +740,7 @@ void main() {
             if (fast > 90 && scale < maxScale) { scale = Math.min(maxScale, scale * 1.1); fast = 0; resize(); }
         }
         heavy = false;
-        const sharpening = roomPass && !sharpDone;
+        const sharpening = roomPass && (!sharpDone || now - sharpAt < FADE + 50);
         if (moving || stale || sharpening || now - lastDraw > gap) { heavy = draw(moving); lastDraw = now; draws++; if (heavy) rooms++; }
         if (meter && now - meterAt > 1000) {
             const per = (n) => Math.round(n * 1000 / (now - meterAt));
@@ -742,7 +754,8 @@ void main() {
 
     function updateTarget() {
         // Scrolling rises and tips the view down toward the floor; mouse or tilt looks around.
-        const progress = window.scrollY / Math.max(1, document.documentElement.scrollHeight - innerHeight);
+        // Measured against the canvas, not innerHeight: a phone's address bar would shift the camera.
+        const progress = Math.min(1, window.scrollY / Math.max(1, document.documentElement.scrollHeight - canvas.clientHeight));
 
         // Wide screens use a longer lens (FOCAL in the shader), so step back from the tree.
         // Phones step back too, with a wider lens, so both trees fit side by side.
@@ -775,7 +788,10 @@ void main() {
         let base = null;
         const onTilt = (e) => {
             if (e.beta == null || e.gamma == null) return;
-            if (!base) base = { b: e.beta, g: e.gamma };
+            if (!base) {
+                base = { b: e.beta, g: e.gamma };
+                if (motionBtn) motionBtn.hidden = true;
+            }
             const clamp = (v) => Math.max(-1, Math.min(1, v));
             const next = { x: clamp((e.gamma - base.g) / 25), y: clamp(-(e.beta - base.b) / 25) };
             // Ignore hand tremor (about a degree): every change moves the camera and redraws the room.
@@ -786,21 +802,15 @@ void main() {
         };
         const motionBtn = document.querySelector('.motion');
         const DOE = window.DeviceOrientationEvent;
-        if (DOE && coarse && typeof DOE.requestPermission === 'function') {
-            // iOS asks for permission, which needs a tap.
-            if (motionBtn) {
+        if (DOE && coarse) {
+            window.addEventListener('deviceorientation', onTilt);
+            // Some browsers (iOS) need a tap to allow tilt; the button hides once tilt data arrives.
+            if (motionBtn && typeof DOE.requestPermission === 'function') {
                 motionBtn.hidden = false;
                 motionBtn.addEventListener('click', () => {
-                    DOE.requestPermission().then((state) => {
-                        if (state === 'granted') {
-                            window.addEventListener('deviceorientation', onTilt);
-                            motionBtn.hidden = true;
-                        }
-                    }).catch(() => {});
+                    DOE.requestPermission().then((state) => { if (state === 'granted') motionBtn.hidden = true; }).catch(() => {});
                 });
             }
-        } else if (DOE && coarse) {
-            window.addEventListener('deviceorientation', onTilt);
         }
     }
 
