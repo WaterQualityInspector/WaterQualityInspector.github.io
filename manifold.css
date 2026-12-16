@@ -489,7 +489,8 @@ button:focus-visible {
    background is what brings phones to a crawl; denser glass keeps the text readable instead. */
 @media (pointer: coarse) {
     :root {
-        --glass: rgba(252, 249, 255, 0.72);
+        --glass: rgba(252, 249, 255, 0.86);   /* denser on phones: no blur behind the text */
+        --glass-strong: rgba(252, 249, 255, 0.9);
     }
 
     .panel,

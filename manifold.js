@@ -4,6 +4,9 @@
     'use strict';
 
     const canvas = document.getElementById('world');
+    // Android's address bar is on top and pushes the page down as it slides in. Pinned to the
+    // bottom of the screen, the background stays put and the bar just covers its top edge.
+    if (canvas && /Android/i.test(navigator.userAgent)) canvas.style.top = 'auto';
     const gl = canvas && canvas.getContext('webgl', { antialias: false, alpha: false, depth: false, powerPreference: 'high-performance',
         failIfMajorPerformanceCaveat: true });   // no WebGL on the CPU: the flat background is kinder
     if (!gl) {
