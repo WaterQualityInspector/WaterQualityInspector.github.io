@@ -119,9 +119,9 @@ float tree(vec3 p) {
         q.x = abs(q.x);
         vec3 r = hash3(id + float(i) * 17.0);
         float al = a * (0.8 + 0.4 * r.x);
-        // Climb: +-25% at the trunk's split, wider each level after (to +-70%), so neighboring clusters sit
-        // at different heights. The sibling bound above allows 6.25 h; the most this can reach is about 4.2 h.
-        float hl = h * (1.0 + (0.5 + 0.3 * float(i)) * (r.y - 0.5));
+        // Climb: +-30% at the trunk's split, wider each level after (to +-90%), so neighboring clusters sit
+        // at different heights. The sibling bound above allows 6.25 h; the most this can reach is about 4.6 h.
+        float hl = h * (1.0 + (0.6 + 0.4 * float(i)) * (r.y - 0.5));
         // Each branch climbs in two stair steps: out, up, out, up.
         dTree = min(dTree, box(q - vec3(al * 0.25, 0.0, 0.0), vec3(al * 0.25 + w, w, w)));
         dTree = min(dTree, box(q - vec3(al * 0.5, hl * 0.25, 0.0), vec3(w, hl * 0.25 + w, w)));
@@ -131,7 +131,7 @@ float tree(vec3 p) {
         if (i > 1) {
             for (int j = 0; j < 3; j++) {
                 vec3 c = hash3(id * 3.1 + float(j) * 5.7 + float(i));
-                vec3 sz = s * vec3(0.6 + 0.6 * c.z, 0.45 + 0.4 * c.x, 0.6 + 0.6 * c.y);
+                vec3 sz = s * 1.15 * vec3(0.6 + 0.6 * c.z, 0.45 + 0.4 * c.x, 0.6 + 0.6 * c.y);
                 vec3 off = (c - 0.5) * s * vec3(2.4, 1.1, 2.4);
                 off.x = max(off.x, sz.x - al * 0.95);
                 off.z = max(off.z, sz.z - pA * 0.95);
@@ -145,8 +145,8 @@ float tree(vec3 p) {
     }
     for (int j = 0; j < 4; j++) {
         vec3 c = hash3(id * 7.3 + float(j) * 2.9);
-        vec3 sz = s * (0.8 + 0.6 * c.yzx);
-        vec3 off = vec3(c.x - 0.5, c.y * 1.2 - 0.25, c.z - 0.5) * s * 1.8;   // tip clusters a little lower or higher
+        vec3 sz = s * 1.15 * (0.8 + 0.6 * c.yzx);
+        vec3 off = vec3(c.x - 0.5, c.y * 1.6 - 0.45, c.z - 0.5) * s * 1.8;   // tip clusters lower or higher
         off.x = max(off.x, sz.x - pB * 0.95);
         off.z = max(off.z, sz.z - pA * 0.95);
         dLeaf = min(dLeaf, box(q - off, sz));
@@ -754,8 +754,9 @@ void main() { gl_FragColor = vec4(softLook(uSoft, gl_FragCoord.xy / uRes, uSoftR
     const target = { yaw: 0, pitch: 0, lift: 0, roll: 0, pal: 0, px: 0, py: 0 };
     const cur = Object.assign({}, target);
     let look = { x: 0, y: 0 };      // mouse or tilt, -1..1
-    let tiltGoal = null;            // where tilt wants look to be; look glides there slowly
-    const TILT_HALF = 450;          // ms for the tilt glide to close half the remaining gap
+    let tiltGoal = null;            // where tilt wants look to be; look glides there
+    let glide = null;               // that glide's start: where look was, and when
+    const GLIDE = 1600;             // ms for a tilt glide, start to stop
     let scale = lite ? 0.4 : 0.75;
     // Behind the reused sharp frame and the soft half-size finish the rough frame barely shows: let it go lower, for frames.
     const maxScale = lite ? 0.6 : 1.0, minScale = lite ? (warp ? 0.12 : 0.18) : 0.3;
@@ -932,20 +933,17 @@ void main() { gl_FragColor = vec4(softLook(uSoft, gl_FragCoord.xy / uRes, uSoftR
         const k = reduceMotion ? 1 : 1 - Math.pow(0.0015, dt / 1000);
         let moving = false;
         if (tiltGoal) {
-            const dx = tiltGoal.x - look.x, dy = tiltGoal.y - look.y;
-            // Within half a degree, jump to the goal: the glide's tail would creep for over a second, holding
-            // off the sharp frame, and the camera's own easing below smooths the last step.
-            if (Math.abs(dx) > 0.02 || Math.abs(dy) > 0.02) {
-                const kt = 1 - Math.pow(0.5, dt / TILT_HALF);
-                look = { x: look.x + dx * kt, y: look.y + dy * kt };
-                moving = true;
-            } else look = tiltGoal;
+            // Cubic ease-out: full speed at the start, slowing smoothly to a stop exactly at the goal after GLIDE ms.
+            // An exponential glide never quite arrives: its tail crept on, and cutting the tail showed as a snap.
+            const u = Math.min(1, Math.max(0, (performance.now() - glide.at) / GLIDE)), e = (1 - u) ** 3;
+            look = { x: tiltGoal.x + (glide.from.x - tiltGoal.x) * e, y: tiltGoal.y + (glide.from.y - tiltGoal.y) * e };
+            if (u < 1) moving = true;
             updateTarget();
         }
         for (const key of ['yaw', 'pitch', 'lift', 'roll', 'pal', 'px', 'py']) {
             const diff = target[key] - cur[key];
-            // Under about half a pixel, land: the camera counts as still and the sharp frame can start.
-            if (Math.abs(diff) > 0.002) { cur[key] += diff * k; moving = true; } else cur[key] = target[key];
+            // Within about a quarter pixel, land: the camera counts as still and the sharp frame can start.
+            if (Math.abs(diff) > 0.0005) { cur[key] += diff * k; moving = true; } else cur[key] = target[key];
         }
         // Adapt resolution to keep the heavy pass smooth on slower GPUs: span is what the last one cost.
         if (heavy === true) {
@@ -1035,7 +1033,8 @@ void main() { gl_FragColor = vec4(softLook(uSoft, gl_FragCoord.xy / uRes, uSoftR
         // Ignore changes under about 5 degrees: hand tremor would keep moving the camera and redrawing the room.
         const from = tiltGoal || look;
         if (Math.abs(next.x - from.x) < 5 / RANGE && Math.abs(next.y - from.y) < 5 / RANGE) return;
-        tiltGoal = next;   // frame() glides look there
+        tiltGoal = next;   // frame() glides look there, from where it is now
+        glide = { from: look, at: performance.now() };
         kick();
     };
     function startMotion() {
