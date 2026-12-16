@@ -4,7 +4,8 @@
     'use strict';
 
     const canvas = document.getElementById('world');
-    const gl = canvas && canvas.getContext('webgl', { antialias: false, alpha: false, depth: false, powerPreference: 'high-performance' });
+    const gl = canvas && canvas.getContext('webgl', { antialias: false, alpha: false, depth: false, powerPreference: 'high-performance',
+        failIfMajorPerformanceCaveat: true });   // no WebGL on the CPU: the flat background is kinder
     if (!gl) {
         document.documentElement.classList.add('no-webgl');
         return;
@@ -12,7 +13,9 @@
 
     const reduceMotion = matchMedia('(prefers-reduced-motion: reduce)').matches;
     const coarse = matchMedia('(pointer: coarse)').matches;
-    const STEPS = coarse ? 72 : 96;
+    // Phones and tablets: fewer steps, samples and leaves, a lower resolution and half the frame rate.
+    const lite = coarse;
+    const STEPS = lite ? 56 : 96;
 
     const VERT = 'attribute vec2 a;void main(){gl_Position=vec4(a,0.0,1.0);}';
 
@@ -25,6 +28,11 @@ uniform vec3 uTree;         // where the main tree stands (wide screens move it 
 uniform vec3 uSkyTop, uSkyLow, uInk;
 
 #define STEPS ${STEPS}
+#define TSHADOW ${lite ? 10 : 18}       // tree shadow steps
+#define TSHADOW_MIN ${lite ? '2.0' : '1.2'}
+#define SHAFTS ${lite ? 7 : 14}         // light shaft samples
+#define LEAVES ${lite ? 20 : 40}
+${lite ? '#define CLUT_SHADOW(x) 1.0' : '#define CLUT_SHADOW(x) clutShadow(x)'}
 #define FAR 900.0
 #define FOCAL (0.58 + 0.12 * clamp((uRes.x / uRes.y - 0.45) / 0.35, 0.0, 1.0) + 0.15 * clamp((uRes.x / uRes.y - 0.8) / 0.7, 0.0, 1.0))
 #define TREE_SCALE 2.6
@@ -180,11 +188,15 @@ float map(vec3 p) {
     room = max(room, -box(p - vec3(55.0, 45.0, -RZ - 2.0), vec3(13.0, 45.0, 4.0)));        // a door out the back
     room = max(room, -box(p - vec3(-70.0, RH + 2.0, -95.0), vec3(13.0, 4.0, 26.0)));       // and one in the ceiling
     dRoom = room;
-    vec2 g = abs(mod(p.yz + GRID * 0.5, GRID) - GRID * 0.5);
-    vec2 g2 = abs(mod(p.yz + 1.5 * GRID, 3.0 * GRID) - 1.5 * GRID);
-    float bars = min(max(abs(p.x + RX + 1.0) - 0.8, min(g.x, g.y) - 0.5),
-                     max(abs(p.x + RX + 1.0) - 2.0, min(g2.x, g2.y) - 1.4));
-    dMull = max(bars, box(p - vec3(-RX - 1.0, RH * 0.5, 0.0), vec3(2.0, RH * 0.5, RZ)));
+    // Bounds first, details only up close: these run at every step of every ray.
+    dMull = box(p - vec3(-RX - 1.0, RH * 0.5, 0.0), vec3(2.0, RH * 0.5, RZ));
+    if (dMull < 2.0) {
+        vec2 g = abs(mod(p.yz + GRID * 0.5, GRID) - GRID * 0.5);
+        vec2 g2 = abs(mod(p.yz + 1.5 * GRID, 3.0 * GRID) - 1.5 * GRID);
+        float bars = min(max(abs(p.x + RX + 1.0) - 0.8, min(g.x, g.y) - 0.5),
+                         max(abs(p.x + RX + 1.0) - 2.0, min(g2.x, g2.y) - 1.4));
+        dMull = max(bars, dMull);
+    }
 
     // Other gravity: stepped tiers hanging point-down from the ceiling over the tree.
     float bbZ = box(p - uTree - vec3(0.0, RH - 18.0, 0.0), vec3(45.0, 19.0, 57.0));
@@ -205,7 +217,9 @@ float map(vec3 p) {
     vec3 gm = p - MINI_AT;
     gm.y = -gm.y;
     vec3 gs = (gm / MINI).zyx;
-    dPlinth = min(plinth(rs) * TREE_SCALE, plinth(gs) * MINI);
+    dPlinth = min(box(rs - vec3(0.0, 1.5, 0.0), vec3(4.3, 1.5, 4.3)) * TREE_SCALE,
+                  box(gs - vec3(0.0, 1.5, 0.0), vec3(4.3, 1.5, 4.3)) * MINI);
+    if (dPlinth < 2.0) dPlinth = min(plinth(rs) * TREE_SCALE, plinth(gs) * MINI);
     float bM = box(rs - vec3(0.0, 17.8, 0.0), vec3(24.5, 16.5, 18.0)) * TREE_SCALE;
     float bG = box(gs - vec3(0.0, 17.8, 0.0), vec3(24.5, 16.5, 18.0)) * MINI;
     bool inG = bG < bM;
@@ -221,7 +235,8 @@ float map(vec3 p) {
     tr = min(tr, max(bM, bG));
 
     // The outside lattice starts 30 units beyond the room's shell.
-    dOut = outer < 0.0 ? 30.0 - outer : max(outside(p), 30.0 - outer);
+    dOut = 30.0 - outer;
+    if (outer > 0.0) dOut = max(outside(p), dOut);
     dClut = max(clutter(p), inner);      // clutter is only indoors: outside, take long strides
     return min(min(min(room, dMull), min(tr, dPlinth)), min(min(odd, dClut), dOut));
 }
@@ -261,11 +276,11 @@ float treeShadow(vec3 p) {
     float t0 = max(max(max(tn.x, tn.y), tn.z), 0.5), t1 = min(min(tf.x, tf.y), tf.z);
     if (t1 < t0) return 1.0;
     float res = 1.0, t = t0;
-    for (int i = 0; i < 18; i++) {
+    for (int i = 0; i < TSHADOW; i++) {
         vec3 rs = ((p + SUN * t - uTree) / TREE_SCALE).zyx;
         float d = tree(rs - vec3(0.0, 1.0, 0.0)) * TREE_SCALE;
         res = min(res, 14.0 * d / t);
-        t += clamp(d, 1.2, 16.0);
+        t += clamp(d, TSHADOW_MIN, 16.0);
         if (res < 0.02 || t > t1) break;
     }
     return clamp(res, 0.0, 1.0);
@@ -288,11 +303,18 @@ float clutShadow(vec3 p) {
 // The same six probes, about one pixel apart, also give the normal.
 float creaseAt(vec3 p, float t, out vec3 n) {
     float e = clamp(t * 1.0 / (uRes.y * FOCAL), 0.003, 1.5);
-    float xp = map(p + vec3(e, 0, 0)), xm = map(p - vec3(e, 0, 0));
-    float yp = map(p + vec3(0, e, 0)), ym = map(p - vec3(0, e, 0));
-    float zp = map(p + vec3(0, 0, e)), zm = map(p - vec3(0, 0, e));
-    n = normalize(vec3(xp - xm, yp - ym, zp - zm));
-    float lap = xp + xm + yp + ym + zp + zm - 6.0 * map(p);
+    // A loop, not six calls: every map() call site inlines the whole scene, which phones choke on.
+    vec3 g = vec3(0.0);
+    float sum = 0.0;
+    for (int i = 0; i < 6; i++) {
+        vec3 ax = i < 2 ? vec3(1.0, 0.0, 0.0) : i < 4 ? vec3(0.0, 1.0, 0.0) : vec3(0.0, 0.0, 1.0);
+        float sg = (i == 0 || i == 2 || i == 4) ? 1.0 : -1.0;
+        float v = map(p + ax * (e * sg));
+        g += ax * (v * sg);
+        sum += v;
+    }
+    n = normalize(g);
+    float lap = sum - 6.0 * map(p);      // last, so the scene globals describe p itself
     return abs(lap) / e;          // 2 on an edge, falling to 0 one probe away
 }
 // Thin-film style iridescence: a cosine palette driven by optical path length.
@@ -376,7 +398,6 @@ void main() {
         vec3 p = ro + rd * t;
         vec3 n;
         float crease = creaseAt(p, t, n);
-        map(p);
         float m = min(min(min(dRoom, dMull), min(dTree, dLeaf)), min(min(dPlinth, dOdd), min(dOut, dClut)));
         // Pick the material before the shadow march, which overwrites dTree and dLeaf.
         float mat = m == dLeaf ? 1.0 : m == dTree ? 2.0 : m == dMull ? 3.0 : m == dPlinth ? 4.0 :
@@ -389,7 +410,7 @@ void main() {
         float film = 1.0 - cosT;          // thin film: the hue follows the viewing angle
         float lit = sunLit(p) * max(dot(n, SUN), 0.0);
         float nearC = clutter(p + n * 0.5);
-        if (lit > 0.001 && mat != 6.0) lit *= treeShadow(p + n * 0.6) * clutShadow(p + n * 0.6);
+        if (lit > 0.001 && mat != 6.0) lit *= treeShadow(p + n * 0.6) * CLUT_SHADOW(p + n * 0.6);
         // Light through the glass carries a faint rainbow, like a thin film on the panes.
         vec3 sun = sunC * lit * mix(vec3(1.0), irid(dot(p, vec3(0.004, 0.006, 0.003)) + uHue), 0.12);
         float nearWin = 0.85 + 0.45 * exp(-(p.x + RX) / 140.0);
@@ -442,15 +463,15 @@ void main() {
     float tIn = min(t, tExit);
     float jit = fract(52.9829189 * fract(dot(gl_FragCoord.xy, vec2(0.06711056, 0.00583715))));   // even, low-grain noise
     float shaft = 0.0;
-    for (int i = 0; i < 14; i++) shaft += sunAir(ro + rd * ((float(i) + jit) / 14.0 * tIn));
-    shaft *= (1.0 - exp(-tIn * 0.003)) / 14.0;
+    for (int i = 0; i < SHAFTS; i++) shaft += sunAir(ro + rd * ((float(i) + jit) / float(SHAFTS) * tIn));
+    shaft *= (1.0 - exp(-tIn * 0.003)) / float(SHAFTS);
     col += sunC * shaft * (0.3 + 0.7 * pow(max(dot(rd, SUN), 0.0), 6.0)) * (t > tExit ? 0.3 : 1.1);
     // Leaves fall upward: tiny cubes drift up through the room toward the ceiling. Each is an exact
     // ray-box hit in its own turning frame; its thin-film color shifts as it turns, it glints
     // when a face catches the sun, and a soft halo blooms around it.
     float tP = t, pa = 0.0;
     vec3 pc = vec3(0.0), glow = vec3(0.0);
-    for (int i = 0; i < 40; i++) {
+    for (int i = 0; i < LEAVES; i++) {
         vec3 h = hash3(float(i) * 7.31 + 1.7);
         float life = fract(uTime * (0.025 + 0.02 * h.y) + h.z);
         vec3 lp = vec3((h.x - 0.5) * 250.0 + 4.0 * sin(uTime * 0.6 + h.y * 6.3),
@@ -544,8 +565,8 @@ void main() {
     const target = { yaw: 0, pitch: 0, lift: 0, roll: 0, pal: 0, px: 0, py: 0 };
     const cur = Object.assign({}, target);
     let look = { x: 0, y: 0 };      // mouse or tilt, -1..1
-    let scale = coarse ? 0.55 : 0.75;
-    const maxScale = coarse ? 0.75 : 1.0;
+    let scale = lite ? 0.4 : 0.75;
+    const maxScale = lite ? 0.6 : 1.0, minScale = lite ? 0.25 : 0.3;
 
     function resize() {
         const dpr = Math.min(window.devicePixelRatio || 1, 2);
@@ -584,7 +605,16 @@ void main() {
 
     // Ease toward the target; between moves keep a slow ambient shimmer at about 30 fps.
     const t0 = performance.now();
-    const ambient = !reduceMotion;
+    let ambient = !reduceMotion;
+    // Add ?fps to the address for a small meter: frames per second, render size, GPU.
+    const meter = /[?&]fps\b/.test(location.search) ? document.body.appendChild(document.createElement('div')) : null;
+    let draws = 0, meterAt = 0, gpu = '';
+    if (meter) {
+        meter.style.cssText = 'position:fixed;left:6px;bottom:6px;z-index:99;font:11px/1.3 monospace;background:#fff;color:#000;padding:3px 6px;max-width:90vw';
+        const ri = gl.getExtension('WEBGL_debug_renderer_info');
+        gpu = ri ? gl.getParameter(ri.UNMASKED_RENDERER_WEBGL) : '';
+    }
+    const gap = lite ? 66 : 32;     // ambient frame interval, ms
     let raf = 0, last = 0, lastDraw = 0, slow = 0, fast = 0;
     function frame(now) {
         raf = 0;
@@ -597,10 +627,15 @@ void main() {
             cur[key] += diff * k;
             if (Math.abs(diff) > 0.0005) moving = true;
         }
-        if (moving || now - lastDraw > 32) { draw(); lastDraw = now; }
+        if (moving || now - lastDraw > gap) { draw(); lastDraw = now; draws++; }
+        if (meter && now - meterAt > 1000) {
+            meter.textContent = `${Math.round(draws * 1000 / (now - meterAt))} fps · ${canvas.width}×${canvas.height} · scale ${scale.toFixed(2)}${ambient ? '' : ' · still'} · ${gpu}`;
+            draws = 0; meterAt = now;
+        }
         // Adapt resolution to keep it smooth on slower GPUs.
         if (dt > 40) { slow++; fast = 0; } else if (dt < 14) { fast++; slow = 0; } else { slow = fast = 0; }
-        if (slow > 6 && scale > 0.3) { scale *= 0.85; slow = 0; resize(); }
+        if (slow > 3 && scale > minScale) { scale = Math.max(minScale, scale * (dt > 120 ? 0.7 : 0.85)); slow = 0; resize(); }
+        else if (slow > 8) ambient = false;     // still slow at the lowest resolution: draw only when the view moves
         if (fast > 90 && scale < maxScale) { scale = Math.min(maxScale, scale * 1.1); fast = 0; resize(); }
         if ((moving || ambient) && !document.hidden) raf = requestAnimationFrame(frame);
         else last = 0;
