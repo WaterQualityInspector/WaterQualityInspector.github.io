@@ -1005,11 +1005,15 @@ void main() { gl_FragColor = vec4(softLook(uSoft, gl_FragCoord.xy / uRes, uSoftR
         // left edge of the centered panels and balances the hanging tree on the right.
         TREE[0] = -50 * wide;
         TREE[2] = 37 * wide;
-        s.yaw = -2.70 + wide * 0.195 - narrow * 0.03 - portrait * 0.05 - l.x * 0.3;
-        s.pitch = 0.36 - wide * 0.12 + narrow * 0.09 - progress * 0.3 + l.y * 0.15;
+        // Mouse and tilt move the view the way the screen faces: once Gravity has rolled the camera, turn
+        // their right and up by the roll (the shader's basis turns the screen's axes the same way).
+        const rc = Math.cos(s.roll), rs = Math.sin(s.roll);
+        const right = (h, v) => h * rc - v * rs, up = (h, v) => h * rs + v * rc;
+        s.yaw = -2.70 + wide * 0.195 - narrow * 0.03 - portrait * 0.05 - right(l.x * 0.3, l.y * 0.15);
+        s.pitch = 0.36 - wide * 0.12 + narrow * 0.09 - progress * 0.3 + up(l.x * 0.3, l.y * 0.15);
         s.lift = progress * 64;
-        s.px = l.x * 10;
-        s.py = l.y * 6;
+        s.px = right(l.x * 10, l.y * 6);
+        s.py = up(l.x * 10, l.y * 6);
         return s;
     }
 
@@ -1092,6 +1096,7 @@ void main() { gl_FragColor = vec4(softLook(uSoft, gl_FragCoord.xy / uRes, uSoftR
         gravityBtn.addEventListener('click', () => {
             target.roll += Math.PI / 2;
             target.pal += 1;
+            updateTarget();   // re-aim the mouse or tilt offset for the new roll
             kick();
         });
     }
