@@ -40,6 +40,8 @@ uniform float uBlend, uHistOk;            // fades in the newest sharp frame; wh
 uniform vec3 uHPos, uHTgt;                // the camera the reused frame was drawn from
 uniform float uHRoll;
 uniform vec2 uRough;                      // rough frame size, to read its depth texel by texel
+uniform vec3 uPPos, uPTgt;                // the camera of the last frame shown, for motion blur
+uniform float uPRoll;
 #endif
 
 #define STEPS ${STEPS}
@@ -540,6 +542,21 @@ void main() {
         }
     }
     sc = mix(sc, texture2D(uSharp, suv), uBlend);
+    // Motion blur: smear along this pixel's motion since the last frame. Fast moves look soft all over,
+    // so the rough frame's patches blend in instead of standing out; slow ones stay crisp.
+    {
+        vec3 pf, pr, pu;
+        basis(uPPos, uPTgt, uPRoll, pf, pr, pu);
+        vec3 d = ro + rd * min(unpackT(sc.a), 1e4) - uPPos;
+        vec2 vel = dot(d, pf) > 0.0 ? gl_FragCoord.xy - toPixel(d, pf, pr, pu) : vec2(0.0);
+        float len = min(length(vel) * 0.5, 48.0);   // half a frame's motion, like a 180-degree shutter
+        if (len > 2.0) {
+            vec2 st = normalize(vel) * len / uRes;
+            vec3 bl = texture2D(uScene, suv - st * 0.5).rgb + texture2D(uScene, suv - st * 0.17).rgb
+                    + texture2D(uScene, suv + st * 0.17).rgb + texture2D(uScene, suv + st * 0.5).rgb;
+            sc.rgb = mix(sc.rgb, bl * 0.25, smoothstep(2.0, 16.0, len) * 0.85);
+        }
+    }
     vec3 col = sc.rgb * 2.0;
     float t = unpackT(sc.a);
 #endif
@@ -612,7 +629,7 @@ void main() {
         gl.linkProgram(prog);
         if (!gl.getProgramParameter(prog, gl.LINK_STATUS)) throw new Error(gl.getProgramInfoLog(prog));
         const U = { prog };
-        ['uRes', 'uCell', 'uTree', 'uPos', 'uTgt', 'uRoll', 'uHue', 'uTime', 'uSkyTop', 'uSkyLow', 'uInk', 'uLeafA', 'uLeafB', 'uSharp', 'uBlend', 'uHist', 'uHistOk', 'uHPos', 'uHTgt', 'uHRoll', 'uRough'].forEach((n) => { U[n] = gl.getUniformLocation(prog, n); });
+        ['uRes', 'uCell', 'uTree', 'uPos', 'uTgt', 'uRoll', 'uHue', 'uTime', 'uSkyTop', 'uSkyLow', 'uInk', 'uLeafA', 'uLeafB', 'uSharp', 'uBlend', 'uHist', 'uHistOk', 'uHPos', 'uHTgt', 'uHRoll', 'uRough', 'uPPos', 'uPTgt', 'uPRoll'].forEach((n) => { U[n] = gl.getUniformLocation(prog, n); });
         return U;
     }
     let roomPass = null, finishPass;
@@ -669,6 +686,7 @@ void main() {
     const sharpType = warp ? half.HALF_FLOAT_OES : gl.UNSIGNED_BYTE;
     const rough = lite ? makeTarget(gl.LINEAR) : null, sharps = lite ? [makeTarget(gl.NEAREST, sharpType), makeTarget(gl.NEAREST, sharpType)] : null;
     let front = null, prev = null;   // newest finished sharp frame, and the one before it while that fades in
+    let lastCam = null;              // the view of the last frame shown, for motion blur
     let stale = lite, band = 0, sharpDone = false, sharpAt = 0, roomTime = 0;   // stale: the rough room needs a redraw
     const FADE = 500;      // ms for the sharp room to fade in over the rough one
 
@@ -686,8 +704,12 @@ void main() {
     const target = { yaw: 0, pitch: 0, lift: 0, roll: 0, pal: 0, px: 0, py: 0 };
     const cur = Object.assign({}, target);
     let look = { x: 0, y: 0 };      // mouse or tilt, -1..1
+    let tiltGoal = null;            // where tilt wants look to be; look glides there slowly
+    const TILT_HALF = 350;          // ms for the tilt glide to close half the remaining gap
     let scale = lite ? 0.4 : 0.75;
-    const maxScale = lite ? 0.6 : 1.0, minScale = lite ? 0.25 : 0.3;
+    // With the warp the rough frame is mostly hidden behind the reused sharp one: let it go lower, for frames.
+    const maxScale = lite ? 0.6 : 1.0, minScale = lite ? (warp ? 0.18 : 0.25) : 0.3;
+    const slowMs = warp ? 28 : 40;   // a heavy frame slower than this counts toward lowering the resolution
 
     function resize() {
         const dpr = Math.min(window.devicePixelRatio || 1, 2);
@@ -726,7 +748,7 @@ void main() {
         });
     }
 
-    // Returns whether a heavy pass ran (one that marches the room).
+    // Returns true if a heavy pass ran (one that marches the room), 'band' for a sharpening band, else false.
     function draw(moving) {
         // Parallax: slide sideways (along the camera's right) and up with the mouse or tilt.
         const x = CAM.x - Math.cos(cur.yaw) * cur.px, z = CAM.z + Math.sin(cur.yaw) * cur.px;
@@ -735,6 +757,7 @@ void main() {
         const time = reduceMotion ? 0 : (performance.now() - t0) / 1000;
         leaves(time);
         const cam = { pos: [x, y, z], tgt: [x + Math.sin(cur.yaw) * cp * 20, y + Math.sin(cur.pitch) * 20, z + Math.cos(cur.yaw) * cp * 20], roll: cur.roll };
+        const prevCam = lastCam || cam;
         let fade = 0, hist = null;
         const run = (U, T, rows, tm) => {
             const w = T ? T.w : canvas.width, h = T ? T.h : canvas.height;
@@ -754,6 +777,7 @@ void main() {
             gl.uniform1f(U.uHue, hue[0]);
             gl.uniform1f(U.uTime, tm);
             if (U.uLeafA) { gl.uniform4fv(U.uLeafA, leafA); gl.uniform4fv(U.uLeafB, leafB); }
+            if (U.uPPos) { gl.uniform3fv(U.uPPos, prevCam.pos); gl.uniform3fv(U.uPTgt, prevCam.tgt); gl.uniform1f(U.uPRoll, prevCam.roll); }
             if (U.uHist) {
                 gl.uniform1i(U.uSharp, 1);
                 gl.uniform1i(U.uHist, 2);
@@ -778,15 +802,16 @@ void main() {
                 stale = false;
                 heavy = true;
             } else if (!sharpDone) {
-                // Still: sharpen a band at a time into the spare frame, each band costing about a rough frame.
+                // Still: sharpen a band at a time into the spare frame, each band costing about a rough frame,
+                // but no smaller than a 0.25-scale one, so a low rough resolution doesn't slow the sharpening.
                 const back = sharps[front === sharps[0] ? 1 : 0];
                 if (band === 0) { roomTime = time; back.cam = cam; }
-                const rows = Math.max(8, Math.ceil(rough.w * rough.h / back.w));
+                const rows = Math.max(8, Math.ceil(Math.max(rough.w * rough.h, 0.0625 * back.w * back.h) / back.w));
                 run(roomPass, back, [band, rows], roomTime);
                 band += rows;
                 sharpDone = band >= back.h;
                 if (sharpDone) { prev = front; front = back; sharpAt = performance.now(); }
-                heavy = true;
+                heavy = 'band';   // a room pass, but not one the resolution tuning should judge
             }
             // Fade in a finished frame over the previous one warped to this view; once it is in, show it as is.
             const f = Math.min(1, (performance.now() - sharpAt) / FADE);
@@ -800,6 +825,7 @@ void main() {
             gl.bindTexture(gl.TEXTURE_2D, rough.tex);
         }
         run(finishPass, null, null, time);
+        lastCam = cam;
         return heavy;
     }
 
@@ -823,14 +849,23 @@ void main() {
         last = now;
         const k = reduceMotion ? 1 : 1 - Math.pow(0.0015, dt / 1000);
         let moving = false;
+        if (tiltGoal) {
+            const dx = tiltGoal.x - look.x, dy = tiltGoal.y - look.y;
+            if (Math.abs(dx) > 0.003 || Math.abs(dy) > 0.003) {
+                const kt = 1 - Math.pow(0.5, dt / TILT_HALF);
+                look = { x: look.x + dx * kt, y: look.y + dy * kt };
+                moving = true;
+            } else look = tiltGoal;
+            updateTarget();
+        }
         for (const key of ['yaw', 'pitch', 'lift', 'roll', 'pal', 'px', 'py']) {
             const diff = target[key] - cur[key];
             cur[key] += diff * k;
             if (Math.abs(diff) > 0.0005) moving = true;
         }
         // Adapt resolution to keep the heavy pass smooth on slower GPUs: span is what the last one cost.
-        if (heavy) {
-            if (span > 40) { slow++; fast = 0; } else if (span < 14) { fast++; slow = 0; } else { slow = fast = 0; }
+        if (heavy === true) {
+            if (span > slowMs) { slow++; fast = 0; } else if (span < 14) { fast++; slow = 0; } else { slow = fast = 0; }
             if (slow > 3 && scale > minScale) { scale = Math.max(minScale, scale * (span > 120 ? 0.7 : 0.85)); slow = 0; resize(); }
             else if (slow > 8 && !roomPass) ambient = false;     // still slow at the lowest resolution: draw only when the view moves
             if (fast > 90 && scale < maxScale) { scale = Math.min(maxScale, scale * 1.1); fast = 0; resize(); }
@@ -893,9 +928,9 @@ void main() {
         }
         const next = { x: -follow('g', e.gamma), y: follow('b', e.beta) };
         // Ignore changes under about 3 degrees: hand tremor would keep moving the camera and redrawing the room.
-        if (Math.abs(next.x - look.x) < 3 / RANGE && Math.abs(next.y - look.y) < 3 / RANGE) return;
-        look = next;
-        updateTarget();
+        const from = tiltGoal || look;
+        if (Math.abs(next.x - from.x) < 3 / RANGE && Math.abs(next.y - from.y) < 3 / RANGE) return;
+        tiltGoal = next;   // frame() glides look there
         kick();
     };
     function startMotion() {
