@@ -26,6 +26,15 @@
 
     const VERT = 'attribute vec2 a;void main(){gl_Position=vec4(a,0.0,1.0);}';
 
+    // Shared by the finish pass and the upscale pass: ordered dither, and a soft upscale of a smaller frame.
+    const SHARED = `
+float bayer2(vec2 a) { a = floor(a); return fract(a.x * 0.5 + a.y * a.y * 0.75); }
+float bayer8(vec2 a) { return (bayer2(0.25 * a) * 0.25 + bayer2(0.5 * a)) * 0.25 + bayer2(a); }
+vec3 dither(vec3 c, float cell) { return floor(c * DITHER + bayer8(gl_FragCoord.xy / max(1.0, floor(cell + 0.5)))) / DITHER; }   // whole-pixel cells keep the pattern regular
+vec3 softUp(sampler2D s, vec2 uv, vec2 res) {   // four bilinear taps a texel apart: smooth, a little blurred
+    vec2 e = 1.0 / res;
+    return 0.25 * (texture2D(s, uv + e).rgb + texture2D(s, uv - e).rgb + texture2D(s, uv + vec2(e.x, -e.y)).rgb + texture2D(s, uv - vec2(e.x, -e.y)).rgb);
+}`;
     const FRAG = (pass) => `
 precision highp float;
 #define PASS ${pass}           // 0: all in one; phones: 1 = the room into a texture, 2 = leaves and finish on top
@@ -42,6 +51,9 @@ uniform float uHRoll;
 uniform vec2 uRough;                      // rough frame size, to read its depth texel by texel
 uniform vec3 uPPos, uPTgt;                // the camera of the last frame shown, for motion blur
 uniform float uPRoll;
+uniform sampler2D uSoft;                  // the half-size frame shown while the view moves or sharpens
+uniform vec2 uSoftRes;
+uniform float uSoftMix, uDither;          // how much of it to show over this one; 0 while drawing it (the upscale pass dithers)
 #endif
 
 #define STEPS ${STEPS}
@@ -359,9 +371,8 @@ vec3 sky(vec3 rd) {
     return mix(c, c * 0.85 + sheen * 0.2, 0.08);
 }
 
-// Ordered (Bayer) dither threshold, 8x8, in [0, 1).
-float bayer2(vec2 a) { a = floor(a); return fract(a.x * 0.5 + a.y * a.y * 0.75); }
-float bayer8(vec2 a) { return (bayer2(0.25 * a) * 0.25 + bayer2(0.5 * a)) * 0.25 + bayer2(a); }
+// Ordered (Bayer) dither threshold, 8x8, in [0, 1), and the soft upscale.
+${SHARED}
 
 // Distance in 8 bits as 40 / (t + 40): even steps in parallax, so a frame warped to a nearby view stays exact.
 float packT(float t) { return t < FAR - 1.0 ? 40.0 / (t + 40.0) : 0.0; }
@@ -512,6 +523,7 @@ void main() {
 #else
     vec2 suv = gl_FragCoord.xy / uRes;
     vec4 sc = texture2D(uScene, suv);
+    sc.rgb = softUp(uScene, suv, uRough * 2.0);   // half-texel taps smooth the rough frame's blocks; depth (alpha) stays unblurred
     // While the view moves, reuse the last sharp frame: follow this pixel's ray to the surface that frame
     // saw, and keep its color if that surface lands back on this pixel and nothing nearer hides it.
     if (uHistOk > 0.5) {
@@ -549,12 +561,12 @@ void main() {
         basis(uPPos, uPTgt, uPRoll, pf, pr, pu);
         vec3 d = ro + rd * min(unpackT(sc.a), 1e4) - uPPos;
         vec2 vel = dot(d, pf) > 0.0 ? gl_FragCoord.xy - toPixel(d, pf, pr, pu) : vec2(0.0);
-        float len = min(length(vel) * 0.5, 48.0);   // half a frame's motion, like a 180-degree shutter
-        if (len > 2.0) {
+        float len = min(length(vel) * 0.75, 32.0);   // three quarters of a frame's motion; this pass runs at half size while moving
+        if (len > 1.0) {
             vec2 st = normalize(vel) * len / uRes;
             vec3 bl = texture2D(uScene, suv - st * 0.5).rgb + texture2D(uScene, suv - st * 0.17).rgb
                     + texture2D(uScene, suv + st * 0.17).rgb + texture2D(uScene, suv + st * 0.5).rgb;
-            sc.rgb = mix(sc.rgb, bl * 0.25, smoothstep(2.0, 16.0, len) * 0.85);
+            sc.rgb = mix(sc.rgb, bl * 0.25, smoothstep(1.0, 8.0, len) * 0.95);
         }
     }
     vec3 col = sc.rgb * 2.0;
@@ -606,10 +618,26 @@ void main() {
     float lum = dot(col, vec3(0.299, 0.587, 0.114));
     col *= mix(vec3(0.93, 0.95, 1.08), vec3(1.06, 1.0, 0.92), smoothstep(0.1, 0.9, lum));
     // Ordered dither to a few levels per channel: gradients turn into a fine printed pattern.
-    col = floor(col * DITHER + bayer8(gl_FragCoord.xy / max(1.0, floor(uCell + 0.5)))) / DITHER;   // whole-pixel cells keep the pattern regular
+#if PASS == 2
+    col = mix(col, softUp(uSoft, suv, uSoftRes), uSoftMix);   // the last soft frame, fading out as the sharp one fades in
+    if (uDither > 0.5) col = dither(col, uCell);
+#else
+    col = dither(col, uCell);
+#endif
     gl_FragColor = vec4(col, 1.0);
 #endif
 }`;
+
+    // Phones, while the view moves or sharpens: the finish pass draws a half-size frame and this spreads it
+    // over the screen, softly, with the dither at full size.
+    const BLIT = `
+precision highp float;
+#define DITHER 8.0
+uniform sampler2D uSoft;
+uniform vec2 uRes, uSoftRes;
+uniform float uCell;
+${SHARED}
+void main() { gl_FragColor = vec4(dither(softUp(uSoft, gl_FragCoord.xy / uRes, uSoftRes), uCell), 1.0); }`;
 
     function compile(type, src) {
         const s = gl.createShader(type);
@@ -621,21 +649,21 @@ void main() {
 
     // Phones run two passes: the room into a texture, redrawn only when the camera moves, and a cheap
     // pass on top of it every frame for the drifting leaves and the finish. Elsewhere one pass does all.
-    function program(pass) {
+    function program(src) {
         const prog = gl.createProgram();
         gl.attachShader(prog, compile(gl.VERTEX_SHADER, VERT));
-        gl.attachShader(prog, compile(gl.FRAGMENT_SHADER, FRAG(pass)));
+        gl.attachShader(prog, compile(gl.FRAGMENT_SHADER, src));
         gl.bindAttribLocation(prog, 0, 'a');
         gl.linkProgram(prog);
         if (!gl.getProgramParameter(prog, gl.LINK_STATUS)) throw new Error(gl.getProgramInfoLog(prog));
         const U = { prog };
-        ['uRes', 'uCell', 'uTree', 'uPos', 'uTgt', 'uRoll', 'uHue', 'uTime', 'uSkyTop', 'uSkyLow', 'uInk', 'uLeafA', 'uLeafB', 'uSharp', 'uBlend', 'uHist', 'uHistOk', 'uHPos', 'uHTgt', 'uHRoll', 'uRough', 'uPPos', 'uPTgt', 'uPRoll'].forEach((n) => { U[n] = gl.getUniformLocation(prog, n); });
+        ['uRes', 'uCell', 'uTree', 'uPos', 'uTgt', 'uRoll', 'uHue', 'uTime', 'uSkyTop', 'uSkyLow', 'uInk', 'uLeafA', 'uLeafB', 'uSharp', 'uBlend', 'uHist', 'uHistOk', 'uHPos', 'uHTgt', 'uHRoll', 'uRough', 'uPPos', 'uPTgt', 'uPRoll', 'uSoft', 'uSoftRes', 'uSoftMix', 'uDither'].forEach((n) => { U[n] = gl.getUniformLocation(prog, n); });
         return U;
     }
-    let roomPass = null, finishPass;
+    let roomPass = null, finishPass, blitPass = null;
     try {
-        if (lite) roomPass = program(1);
-        finishPass = program(lite ? 2 : 0);
+        if (lite) { roomPass = program(FRAG(1)); blitPass = program(BLIT); }
+        finishPass = program(FRAG(lite ? 2 : 0));
     } catch (err) {
         console.warn('World shader failed, using the flat background instead.', err);
         document.documentElement.classList.add('no-webgl');
@@ -685,6 +713,7 @@ void main() {
     }
     const sharpType = warp ? half.HALF_FLOAT_OES : gl.UNSIGNED_BYTE;
     const rough = lite ? makeTarget(gl.LINEAR) : null, sharps = lite ? [makeTarget(gl.NEAREST, sharpType), makeTarget(gl.NEAREST, sharpType)] : null;
+    const softFrame = lite ? makeTarget(gl.LINEAR) : null;   // half size, shown while the view moves or sharpens
     let front = null, prev = null;   // newest finished sharp frame, and the one before it while that fades in
     let lastCam = null;              // the view of the last frame shown, for motion blur
     let stale = lite, band = 0, sharpDone = false, sharpAt = 0, roomTime = 0;   // stale: the rough room needs a redraw
@@ -705,10 +734,10 @@ void main() {
     const cur = Object.assign({}, target);
     let look = { x: 0, y: 0 };      // mouse or tilt, -1..1
     let tiltGoal = null;            // where tilt wants look to be; look glides there slowly
-    const TILT_HALF = 350;          // ms for the tilt glide to close half the remaining gap
+    const TILT_HALF = 1100;         // ms for the tilt glide to close half the remaining gap
     let scale = lite ? 0.4 : 0.75;
-    // With the warp the rough frame is mostly hidden behind the reused sharp one: let it go lower, for frames.
-    const maxScale = lite ? 0.6 : 1.0, minScale = lite ? (warp ? 0.18 : 0.25) : 0.3;
+    // Behind the reused sharp frame and the soft half-size finish the rough frame barely shows: let it go lower, for frames.
+    const maxScale = lite ? 0.6 : 1.0, minScale = lite ? (warp ? 0.12 : 0.18) : 0.3;
     const slowMs = warp ? 28 : 40;   // a heavy frame slower than this counts toward lowering the resolution
 
     function resize() {
@@ -722,6 +751,7 @@ void main() {
         if (lite) {
             if (sizeTarget(sharps[0], w, h) | sizeTarget(sharps[1], w, h)) { band = 0; sharpDone = false; front = prev = null; }
             if (sizeTarget(rough, ...size(scale))) stale = true;
+            sizeTarget(softFrame, ...size(0.5));
         }
     }
 
@@ -758,7 +788,7 @@ void main() {
         leaves(time);
         const cam = { pos: [x, y, z], tgt: [x + Math.sin(cur.yaw) * cp * 20, y + Math.sin(cur.pitch) * 20, z + Math.cos(cur.yaw) * cp * 20], roll: cur.roll };
         const prevCam = lastCam || cam;
-        let fade = 0, hist = null;
+        let fade = 0, hist = null, softMix = 0;
         const run = (U, T, rows, tm) => {
             const w = T ? T.w : canvas.width, h = T ? T.h : canvas.height;
             gl.bindFramebuffer(gl.FRAMEBUFFER, T ? T.fbo : null);
@@ -778,6 +808,8 @@ void main() {
             gl.uniform1f(U.uTime, tm);
             if (U.uLeafA) { gl.uniform4fv(U.uLeafA, leafA); gl.uniform4fv(U.uLeafB, leafB); }
             if (U.uPPos) { gl.uniform3fv(U.uPPos, prevCam.pos); gl.uniform3fv(U.uPTgt, prevCam.tgt); gl.uniform1f(U.uPRoll, prevCam.roll); }
+            if (U.uSoft) { gl.uniform1i(U.uSoft, 3); gl.uniform2f(U.uSoftRes, softFrame.w, softFrame.h); }
+            if (U.uDither) { gl.uniform1f(U.uDither, T === softFrame ? 0 : 1); gl.uniform1f(U.uSoftMix, T === softFrame ? 0 : softMix); }
             if (U.uHist) {
                 gl.uniform1i(U.uSharp, 1);
                 gl.uniform1i(U.uHist, 2);
@@ -824,7 +856,20 @@ void main() {
             gl.activeTexture(gl.TEXTURE0);
             gl.bindTexture(gl.TEXTURE_2D, rough.tex);
         }
-        run(finishPass, null, null, time);
+        // Moving or sharpening: finish at half size and spread it over the screen, soft. Once the sharp frame is
+        // in, finish at full size, fading out of the last soft frame while the sharp one fades in.
+        const soft = roomPass && !sharpDone;
+        if (roomPass) {
+            softMix = 1 - fade;
+            gl.activeTexture(gl.TEXTURE3);
+            gl.bindTexture(gl.TEXTURE_2D, soft ? rough.tex : softFrame.tex);   // never read the frame being drawn into
+        }
+        if (soft) {
+            run(finishPass, softFrame, null, time);
+            gl.bindTexture(gl.TEXTURE_2D, softFrame.tex);
+            run(blitPass, null, null, time);
+        } else run(finishPass, null, null, time);
+        gl.activeTexture(gl.TEXTURE0);
         lastCam = cam;
         return heavy;
     }
