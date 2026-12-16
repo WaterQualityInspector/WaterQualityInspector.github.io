@@ -130,10 +130,10 @@ float tree(vec3 p) {
         dTree = min(dTree, box(q - vec3(al, hl * 0.75, 0.0), vec3(w, hl * 0.25 + w, w)));
         q -= vec3(al, hl, 0.0);
         if (i > 1) {
-            for (int j = 0; j < 3; j++) {
+            for (int j = 0; j < 4; j++) {
                 vec3 c = hash3(id * 3.1 + float(j) * 5.7 + float(i));
-                vec3 sz = s * 1.15 * vec3(0.6 + 0.6 * c.z, 0.45 + 0.4 * c.x, 0.6 + 0.6 * c.y);
-                vec3 off = (c - 0.5) * s * vec3(2.4, 1.1, 2.4);
+                vec3 sz = s * 1.25 * vec3(0.6 + 0.6 * c.z, 0.45 + 0.4 * c.x, 0.6 + 0.6 * c.y);
+                vec3 off = (c - 0.5) * s * vec3(2.8, 1.3, 2.8);
                 off.x = max(off.x, sz.x - al * 0.95);
                 off.z = max(off.z, sz.z - pA * 0.95);
                 off.y = max(off.y, sz.y + w * 1.4);
@@ -144,10 +144,10 @@ float tree(vec3 p) {
         q = q.zyx;
         a *= 0.68; h *= 0.8; w *= 0.72; s *= 0.82;
     }
-    for (int j = 0; j < 4; j++) {
+    for (int j = 0; j < 5; j++) {
         vec3 c = hash3(id * 7.3 + float(j) * 2.9);
-        vec3 sz = s * 1.15 * (0.8 + 0.6 * c.yzx);
-        vec3 off = vec3(c.x - 0.5, c.y * 1.6 - 0.45, c.z - 0.5) * s * 1.8;   // tip clusters lower or higher
+        vec3 sz = s * 1.25 * (0.8 + 0.6 * c.yzx);
+        vec3 off = vec3(c.x - 0.5, c.y * 1.6 - 0.45, c.z - 0.5) * s * 2.0;   // tip clusters lower or higher
         off.x = max(off.x, sz.x - pB * 0.95);
         off.z = max(off.z, sz.z - pA * 0.95);
         dLeaf = min(dLeaf, box(q - off, sz));
