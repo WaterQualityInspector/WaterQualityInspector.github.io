@@ -1,0 +1,693 @@
+// An outlined, sunlit room with one iridescent cubic tree and pieces of other gravity, ray-marched from a signed distance field.
+// No libraries: one full-screen WebGL shader, rendered only when the camera moves.
+(function () {
+    'use strict';
+
+    const canvas = document.getElementById('world');
+    const gl = canvas && canvas.getContext('webgl', { antialias: false, alpha: false, depth: false, powerPreference: 'high-performance' });
+    if (!gl) {
+        document.documentElement.classList.add('no-webgl');
+        return;
+    }
+
+    const reduceMotion = matchMedia('(prefers-reduced-motion: reduce)').matches;
+    const coarse = matchMedia('(pointer: coarse)').matches;
+    const STEPS = coarse ? 72 : 96;
+
+    const VERT = 'attribute vec2 a;void main(){gl_Position=vec4(a,0.0,1.0);}';
+
+    const FRAG = `
+precision highp float;
+uniform vec2 uRes;
+uniform vec3 uPos, uTgt;
+uniform float uRoll, uHue, uTime, uCell;   // uCell: canvas pixels per dither cell
+uniform vec3 uTree;         // where the main tree stands (wide screens move it toward the window)
+uniform vec3 uSkyTop, uSkyLow, uInk;
+
+#define STEPS ${STEPS}
+#define FAR 900.0
+#define FOCAL (0.58 + 0.12 * clamp((uRes.x / uRes.y - 0.45) / 0.35, 0.0, 1.0) + 0.15 * clamp((uRes.x / uRes.y - 0.8) / 0.7, 0.0, 1.0))
+#define TREE_SCALE 2.6
+#define MINI 1.7              // the upside-down tree on the ceiling
+#define MINI_AT vec3(70.0, RH, -110.0)
+#define RX 140.0            // room half width; the glass wall is at x = -RX
+#define RZ 170.0            // room half depth
+#define RH 160.0            // ceiling height
+#define GRID 24.0           // glass wall mullion spacing
+#define SUN vec3(-0.7778, 0.4687, -0.4188)  // toward a low sun, outside the glass wall and behind the tree
+
+float dRoom, dMull, dTree, dLeaf, dPlinth, dOdd, dOut, dClut;
+vec3 gInv;     // 1 / direction of the ray being marched (every map() call is on that ray)
+float gMini;                // 1 where the small upside-down tree is the nearer tree
+
+float box(vec3 p, vec3 b) {
+    vec3 q = abs(p) - b;
+    return length(max(q, 0.0)) + min(max(q.x, max(q.y, q.z)), 0.0);
+}
+
+vec3 hash3(float n) {
+    return fract(sin(n * vec3(12.9898, 78.233, 37.719)) * 43758.5453);
+}
+
+float hash1(vec3 n) {
+    return fract(sin(dot(n, vec3(12.9898, 78.233, 37.719))) * 43758.5453);
+}
+
+// Stair-stepped branching tree: each level splits in two and turns 90 degrees.
+// Every branch gets its own id, which jitters its length and scatters its cubes.
+float tree(vec3 p) {
+    dTree = box(p - vec3(0.0, 6.0, 0.0), vec3(0.8, 6.0, 0.8));
+    dLeaf = 1e9;
+    vec3 q = p - vec3(0.0, 12.0, 0.0);
+    float a = 9.5, h = 4.0, w = 0.9, s = 3.4, id = 1.0, pA = 1e3, pB = 1e3, sib = 1e9, clip = 1e9;
+    for (int i = 0; i < 4; i++) {
+        // The mirrored sibling branch is not evaluated, but it lies past this plane inside this box.
+        float sx = 3.75 * a + 2.4 * s, sy = 6.25 * h + 2.9 * s + 1.4 * w;
+        sib = min(sib, box(vec3(abs(q.x) + sx * 0.5, q.y - (sy - w) * 0.5, q.z), vec3(sx * 0.5, (sy + w) * 0.5, 2.55 * a + 2.4 * s)) + 0.7);
+        clip = min(clip, abs(q.x));
+        id = id * 2.0 + step(0.0, q.x);
+        q.x = abs(q.x);
+        vec3 r = hash3(id + float(i) * 17.0);
+        float al = a * (0.8 + 0.4 * r.x);
+        float hl = h * (0.75 + 0.5 * r.y);
+        // Each branch climbs in two stair steps: out, up, out, up.
+        dTree = min(dTree, box(q - vec3(al * 0.25, 0.0, 0.0), vec3(al * 0.25 + w, w, w)));
+        dTree = min(dTree, box(q - vec3(al * 0.5, hl * 0.25, 0.0), vec3(w, hl * 0.25 + w, w)));
+        dTree = min(dTree, box(q - vec3(al * 0.75, hl * 0.5, 0.0), vec3(al * 0.25 + w, w, w)));
+        dTree = min(dTree, box(q - vec3(al, hl * 0.75, 0.0), vec3(w, hl * 0.25 + w, w)));
+        q -= vec3(al, hl, 0.0);
+        if (i > 1) {
+            for (int j = 0; j < 3; j++) {
+                vec3 c = hash3(id * 3.1 + float(j) * 5.7 + float(i));
+                vec3 sz = s * vec3(0.6 + 0.6 * c.z, 0.45 + 0.4 * c.x, 0.6 + 0.6 * c.y);
+                vec3 off = (c - 0.5) * s * vec3(2.4, 1.1, 2.4);
+                off.x = max(off.x, sz.x - al * 0.95);
+                off.z = max(off.z, sz.z - pA * 0.95);
+                off.y = max(off.y, sz.y + w * 1.4);
+                dLeaf = min(dLeaf, box(q - off, sz));
+            }
+        }
+        pB = pA; pA = al;
+        q = q.zyx;
+        a *= 0.68; h *= 0.8; w *= 0.72; s *= 0.82;
+    }
+    for (int j = 0; j < 4; j++) {
+        vec3 c = hash3(id * 7.3 + float(j) * 2.9);
+        vec3 sz = s * (0.8 + 0.6 * c.yzx);
+        vec3 off = vec3(c.x - 0.5, c.y * 0.8, c.z - 0.5) * s * 1.8;
+        off.x = max(off.x, sz.x - pB * 0.95);
+        off.z = max(off.z, sz.z - pA * 0.95);
+        dLeaf = min(dLeaf, box(q - off, sz));
+    }
+    // Cubes are cut flat where they cross a split plane; telling the inside about that cut
+    // lets an overshooting ray settle on the cut face instead of bouncing across the plane.
+    dLeaf = max(dLeaf, -clip);
+    return min(min(dTree, dLeaf), sib);
+}
+
+mat2 rot(float a) { float c = cos(a), s = sin(a); return mat2(c, s, -s, c); }
+
+// Outside: an endless lattice of cells, some holding one slowly tumbling shape: a block, a plate,
+// a long beam, an octahedron or a square frame. Every shape fits in a sphere of radius 60, so it
+// keeps 15 units clear of its 150-unit cell, so stepping to where the ray leaves the cell, plus 8,
+// never reaches a shape in the next one. Measured along the ray, an empty cell is one step even for
+// rays skimming a cell wall (with a plain distance bound they starve near the horizon).
+float outside(vec3 p) {
+    vec3 P = vec3(150.0);
+    vec3 id = floor(p / P + 0.5);
+    vec3 q = p - id * P;
+    vec3 b = (sign(gInv) * P * 0.5 - q) * gInv;
+    float bd = min(b.x, min(b.y, b.z)) + 8.0;
+    float h = hash1(id);
+    if (h < 0.45) return bd;
+    vec3 r = fract(h * vec3(7.1, 13.3, 3.7));
+    // A slow tumble, each shape at its own pace (rotation keeps it inside its sphere).
+    vec3 a = fract(h * vec3(17.9, 5.3, 11.1)) * 6.2832 + uTime * (0.03 + 0.05 * r.zxy);
+    q.xz = rot(a.x) * q.xz;
+    q.yz = rot(a.y) * q.yz;
+    q.xy = rot(a.z) * q.xy;
+    float kind = fract(h * 23.7);
+    float d;
+    if (kind < 0.3) d = box(q, vec3(10.0) + 18.0 * r);                                       // block
+    else if (kind < 0.5) d = box(q, vec3(18.0 + 14.0 * r.x, 1.5, 18.0 + 14.0 * r.z));        // plate
+    else if (kind < 0.7) d = box(q, vec3(3.0 + 2.0 * r.x, 32.0 + 20.0 * r.y, 3.0 + 2.0 * r.z)); // beam
+    else if (kind < 0.85) d = (abs(q.x) + abs(q.y) + abs(q.z) - 22.0 - 20.0 * r.y) * 0.57735;  // octahedron
+    else {                                                                                   // square frame
+        float s = 20.0 + 12.0 * r.x;
+        d = max(box(q, vec3(s, s, 2.5)), -box(q, vec3(s - 4.0, s - 4.0, 4.0)));
+    }
+    return min(d, bd);
+}
+
+float plinth(vec3 q) {
+    return min(min(box(q - vec3(0.0, 0.5, 0.0), vec3(4.3, 0.5, 4.3)),
+                   box(q - vec3(0.0, 1.5, 0.0), vec3(3.2, 0.5, 3.2))),
+               box(q - vec3(0.0, 2.5, 0.0), vec3(2.2, 0.5, 2.2)));
+}
+
+// Clutter on the floor: in some cells of a 26-unit grid, a block, sometimes with a smaller one on top.
+// Blocks stay 2 units inside their cell and below y = 5, well under the camera, so the larger of the
+// two bounds is a safe step: rays skimming above the blocks still take long strides.
+float clutter(vec3 p) {
+    float top = p.y - 5.0;
+    if (top > 15.0) return top;
+    vec2 id = floor(p.xz / 26.0 + 0.5);
+    vec2 q = p.xz - id * 26.0;
+    float bd = max(top, 15.0 - max(abs(q.x), abs(q.y)));
+    vec2 cc = id * 26.0;
+    vec3 h = hash3(id.x * 17.0 + id.y * 131.0 + 3.0);
+    // Empty cells, and none by the plinth, near the cameras or against the walls.
+    if (h.x < 0.68 || max(abs(cc.x - uTree.x), abs(cc.y - uTree.z)) < 32.0 || cc.y > 85.0 || abs(cc.x) > 128.0 || cc.y < -150.0)
+        return bd;
+    vec3 s = vec3(0.8 + 1.8 * h.y, 0.5 + 0.9 * h.z, 0.8 + 1.8 * fract(h.y * 7.3));
+    vec2 o = (fract(h.yz * 13.7) - 0.5) * (2.0 * (11.0 - max(s.x, s.z)));
+    vec3 r = vec3(q.x - o.x, p.y - s.y, q.y - o.y);
+    float d = box(r, s);
+    if (fract(h.x * 9.1) > 0.5) {
+        vec3 s2 = s * vec3(0.55, 0.6, 0.55);
+        d = min(d, box(r - vec3(s.x - s2.x, s.y + s2.y, 0.0), s2));
+    }
+    return min(d, bd);
+}
+
+float map(vec3 p) {
+    // The room: a hollow box whose left wall is an open grid of glass panes.
+    vec3 c = vec3(0.0, RH * 0.5, 0.0);
+    float inner = box(p - c, vec3(RX, RH * 0.5, RZ));
+    float outer = box(p - c, vec3(RX + 4.0, RH * 0.5 + 4.0, RZ + 4.0));
+    float room = max(outer, -inner);
+    room = max(room, -box(p - vec3(-RX - 2.0, RH * 0.5, 0.0), vec3(4.0, RH * 0.5, RZ)));    // glass wall opening
+    room = max(room, -box(p - vec3(55.0, 45.0, -RZ - 2.0), vec3(13.0, 45.0, 4.0)));        // a door out the back
+    room = max(room, -box(p - vec3(-70.0, RH + 2.0, -95.0), vec3(13.0, 4.0, 26.0)));       // and one in the ceiling
+    dRoom = room;
+    vec2 g = abs(mod(p.yz + GRID * 0.5, GRID) - GRID * 0.5);
+    vec2 g2 = abs(mod(p.yz + 1.5 * GRID, 3.0 * GRID) - 1.5 * GRID);
+    float bars = min(max(abs(p.x + RX + 1.0) - 0.8, min(g.x, g.y) - 0.5),
+                     max(abs(p.x + RX + 1.0) - 2.0, min(g2.x, g2.y) - 1.4));
+    dMull = max(bars, box(p - vec3(-RX - 1.0, RH * 0.5, 0.0), vec3(2.0, RH * 0.5, RZ)));
+
+    // Other gravity: stepped tiers hanging point-down from the ceiling over the tree.
+    float bbZ = box(p - uTree - vec3(0.0, RH - 18.0, 0.0), vec3(45.0, 19.0, 57.0));
+    float odd = bbZ;
+    if (bbZ < 4.0) {
+        odd = 1e9;
+        for (int k = 0; k < 6; k++) {
+            float fk = float(k);
+            odd = min(odd, box(p - uTree - vec3(0.0, RH - (fk + 0.5) * 6.0, 0.0), vec3(44.0 - 7.0 * fk, 3.0, 56.0 - 9.0 * fk)));
+        }
+    }
+    dOdd = odd;
+
+    // The tree on its stepped plinth, and a small copy hanging upside down from the ceiling.
+    // Only the nearer one is evaluated (a second tree() here would double the shader); the other
+    // counts as its box, worst case over any hash values. The two boxes never overlap.
+    vec3 rs = ((p - uTree) / TREE_SCALE).zyx;      // widest spread runs along the room
+    vec3 gm = p - MINI_AT;
+    gm.y = -gm.y;
+    vec3 gs = (gm / MINI).zyx;
+    dPlinth = min(plinth(rs) * TREE_SCALE, plinth(gs) * MINI);
+    float bM = box(rs - vec3(0.0, 17.8, 0.0), vec3(24.5, 16.5, 18.0)) * TREE_SCALE;
+    float bG = box(gs - vec3(0.0, 17.8, 0.0), vec3(24.5, 16.5, 18.0)) * MINI;
+    bool inG = bG < bM;
+    gMini = inG ? 1.0 : 0.0;
+    float tr = min(bM, bG);
+    dTree = 1e9; dLeaf = 1e9;
+    if (tr < 4.0) {
+        float sc = inG ? MINI : TREE_SCALE;
+        tr = tree((inG ? gs : rs) - vec3(0.0, 1.0, 0.0)) * sc;
+        dTree *= sc;
+        dLeaf *= sc;
+    }
+    tr = min(tr, max(bM, bG));
+
+    // The outside lattice starts 30 units beyond the room's shell.
+    dOut = outer < 0.0 ? 30.0 - outer : max(outside(p), 30.0 - outer);
+    dClut = max(clutter(p), inner);      // clutter is only indoors: outside, take long strides
+    return min(min(min(room, dMull), min(tr, dPlinth)), min(min(odd, dClut), dOut));
+}
+
+// Sunlight through the glass wall: where does the ray toward the sun cross the wall, and is
+// that point inside the window and clear of the mullions? All analytic, no marching.
+float sunLit(vec3 p) {
+    if (p.x < -RX) return 1.0;
+    float s = (-RX - p.x) / SUN.x;
+    vec2 w = vec2(p.y, p.z) + vec2(SUN.y, SUN.z) * s;
+    float inWin = step(0.0, w.x) * step(w.x, RH) * step(abs(w.y), RZ);
+    float pen = 0.3 + s * 0.006;
+    vec2 g = abs(mod(w + GRID * 0.5, GRID) - GRID * 0.5);
+    vec2 g2 = abs(mod(w + 1.5 * GRID, 3.0 * GRID) - 1.5 * GRID);
+    float bars = mix(0.6, 1.0, smoothstep(0.5, 0.5 + pen, min(g.x, g.y)));
+    bars *= mix(0.3, 1.0, smoothstep(1.4, 1.4 + pen, min(g2.x, g2.y)));
+    return inWin * bars;
+}
+
+// Light in the air: like sunLit, but some panes pour in stronger beams than others, so the haze
+// breaks into separate shafts. Only used for the glow in the air, never for surfaces.
+float sunAir(vec3 p) {
+    float s = (-RX - p.x) / SUN.x;
+    vec2 w = vec2(p.y, p.z) + vec2(SUN.y, SUN.z) * s;
+    if (w.x < 0.0 || w.x > RH || abs(w.y) > RZ) return 0.0;
+    float h = hash1(vec3(floor(w / GRID + 0.5), 5.0));
+    vec2 g = abs(fract(w / GRID + 0.5) - 0.5) * GRID;
+    return smoothstep(0.6, 2.5, min(g.x, g.y)) * (0.06 + 0.94 * smoothstep(0.8, 0.92, h));
+}
+
+// Soft shadow of the tree only, marched just where the sun ray passes through the tree's box.
+float treeShadow(vec3 p) {
+    vec3 c = uTree + vec3(0.0, 46.3, 0.0), h = vec3(46.8, 42.9, 63.7);
+    vec3 inv = 1.0 / SUN;
+    vec3 tA = (c - h - p) * inv, tB = (c + h - p) * inv;
+    vec3 tn = min(tA, tB), tf = max(tA, tB);
+    float t0 = max(max(max(tn.x, tn.y), tn.z), 0.5), t1 = min(min(tf.x, tf.y), tf.z);
+    if (t1 < t0) return 1.0;
+    float res = 1.0, t = t0;
+    for (int i = 0; i < 18; i++) {
+        vec3 rs = ((p + SUN * t - uTree) / TREE_SCALE).zyx;
+        float d = tree(rs - vec3(0.0, 1.0, 0.0)) * TREE_SCALE;
+        res = min(res, 14.0 * d / t);
+        t += clamp(d, 1.2, 16.0);
+        if (res < 0.02 || t > t1) break;
+    }
+    return clamp(res, 0.0, 1.0);
+}
+
+// Blocks are low, so their shadows are short: a few steps of the clutter field, near the floor only.
+float clutShadow(vec3 p) {
+    if (p.y > 5.0) return 1.0;
+    float res = 1.0, t = 0.3;
+    for (int i = 0; i < 10; i++) {
+        float d = clutter(p + SUN * t);
+        res = min(res, 10.0 * d / t);
+        t += clamp(d, 0.3, 3.0);
+        if (res < 0.02 || t > 16.0) break;
+    }
+    return clamp(res, 0.0, 1.0);
+}
+
+// Creases show up as a non-zero Laplacian of the distance field; flat faces have none.
+// The same six probes, about one pixel apart, also give the normal.
+float creaseAt(vec3 p, float t, out vec3 n) {
+    float e = clamp(t * 1.0 / (uRes.y * FOCAL), 0.003, 1.5);
+    float xp = map(p + vec3(e, 0, 0)), xm = map(p - vec3(e, 0, 0));
+    float yp = map(p + vec3(0, e, 0)), ym = map(p - vec3(0, e, 0));
+    float zp = map(p + vec3(0, 0, e)), zm = map(p - vec3(0, 0, e));
+    n = normalize(vec3(xp - xm, yp - ym, zp - zm));
+    float lap = xp + xm + yp + ym + zp + zm - 6.0 * map(p);
+    return abs(lap) / e;          // 2 on an edge, falling to 0 one probe away
+}
+// Thin-film style iridescence: a cosine palette driven by optical path length.
+vec3 irid(float x) {
+    return 0.5 + 0.5 * cos(6.28318 * (x + vec3(0.0, 0.33, 0.67)));
+}
+
+// Cyan, blue, magenta, green: the saturated sweep used for the tree canopy.
+vec3 leafCol(float x) {
+    float s = fract(x) * 4.0;
+    vec3 c0 = vec3(0.1, 0.97, 0.88), c1 = vec3(0.25, 0.6, 1.0);
+    vec3 c2 = vec3(0.97, 0.3, 0.92), c3 = vec3(0.4, 1.0, 0.6);
+    if (s < 1.0) return mix(c0, c1, smoothstep(0.0, 1.0, s));
+    if (s < 2.0) return mix(c1, c2, smoothstep(1.0, 2.0, s));
+    if (s < 3.0) return mix(c2, c3, smoothstep(2.0, 3.0, s));
+    return mix(c3, c0, smoothstep(3.0, 4.0, s));
+}
+
+vec3 sky(vec3 rd) {
+    float h = clamp(0.45 * rd.y - 0.5 * rd.x + 0.1, 0.0, 1.0);
+    vec3 c = mix(uSkyLow, uSkyTop, min(1.0, h * h * 1.3));
+    vec3 sheen = irid(rd.y * 1.2 + rd.x * 0.5 + uTime * 0.04);
+    return mix(c, c * 0.85 + sheen * 0.2, 0.08);
+}
+
+// Ordered (Bayer) dither threshold, 8x8, in [0, 1).
+float bayer2(vec2 a) { a = floor(a); return fract(a.x * 0.5 + a.y * a.y * 0.75); }
+float bayer8(vec2 a) { return (bayer2(0.25 * a) * 0.25 + bayer2(0.5 * a)) * 0.25 + bayer2(a); }
+
+void main() {
+    // Portrait screens get a wider horizontal view so the scene still fits.
+    float scr = min(uRes.y, max(uRes.x, uRes.y * 0.75));
+    vec2 uv = (gl_FragCoord.xy - 0.5 * uRes) / scr;
+    // Shifted lens like an architectural camera: off-center framing, verticals stay straight.
+    vec2 lens = uv + vec2(0.1 * uRes.x / scr, 0.0);
+    vec3 fw = normalize(uTgt - uPos);
+    vec3 rt = normalize(cross(fw, vec3(0.0, 1.0, 0.0)));
+    vec3 up = cross(rt, fw);
+    float cr = cos(uRoll), sr = sin(uRoll);
+    vec3 r2 = rt * cr + up * sr;
+    vec3 u2 = up * cr - rt * sr;
+    vec3 rd = normalize(lens.x * r2 + lens.y * u2 + FOCAL * fw);
+    vec3 ro = uPos;
+
+    float px = 0.9 * length(vec3(lens, FOCAL)) / (scr * FOCAL);
+    float t = 0.05, d = 1e9, prevD = 1e9, prevT = 0.0, minR = 1e9, tGraze = FAR;
+    bool hit = false;
+    gInv = 1.0 / (rd + 1e-6);
+    for (int i = 0; i < STEPS; i++) {
+        d = map(ro + rd * t);
+        if (d > prevD && prevT > 0.3) {               // passed a local minimum: the ray grazed something
+            float r = prevD / prevT;
+            if (r < minR) { minR = r; tGraze = prevT; }
+        }
+        prevD = d; prevT = t;
+        if (abs(d) < 0.0005 * t) { hit = true; break; }
+        t += d * 0.9;                                 // a negative d backs out of an overshoot
+        if (t > FAR) break;
+    }
+    // Where the ray leaves the room: only the part of it outside gets hazed.
+    vec3 rc = ro - vec3(0.0, RH * 0.5, 0.0);
+    vec3 inv = gInv;
+    vec3 tA = (vec3(-RX, -RH * 0.5, -RZ) - rc) * inv, tB = (vec3(RX, RH * 0.5, RZ) - rc) * inv;
+    float tExit = min(min(max(tA.x, tB.x), max(tA.y, tB.y)), max(tA.z, tB.z));
+    // Out of steps inside the room (rays skimming the floor toward a far wall): the room is a box,
+    // so jump to where the ray leaves it, which is a floor or wall unless it is an opening.
+    if (!hit && t < tExit) {
+        t = tExit - 0.01;
+        d = map(ro + rd * t);
+        hit = d < 0.5;
+    }
+    // Out of steps while still close to a surface: shade it rather than punch a hole to the sky.
+    if (!hit && t < FAR && d < 0.02 * t) hit = true;
+
+
+    vec3 amb = mix(uInk * 1.8, uSkyTop, 0.12);                 // indoor shade: deep, slightly warm indigo
+    vec3 sunC = mix(uSkyTop, vec3(1.0), 0.45) * 1.35;
+    vec3 col;
+    float solid = 0.0, fog = 0.0;
+    if (hit) {
+        vec3 p = ro + rd * t;
+        vec3 n;
+        float crease = creaseAt(p, t, n);
+        map(p);
+        float m = min(min(min(dRoom, dMull), min(dTree, dLeaf)), min(min(dPlinth, dOdd), min(dOut, dClut)));
+        // Pick the material before the shadow march, which overwrites dTree and dLeaf.
+        float mat = m == dLeaf ? 1.0 : m == dTree ? 2.0 : m == dMull ? 3.0 : m == dPlinth ? 4.0 :
+                    m == dOdd ? 5.0 : m == dOut ? 6.0 : m == dClut ? 8.0 : 0.0;
+        // Hairline outlines on the clutter and the hanging tree; the main tree keeps its bolder line.
+        bool thin = mat == 8.0 || (gMini > 0.5 && (mat == 1.0 || mat == 2.0)) || (mat == 4.0 && p.y > 80.0);
+        float edge = thin ? smoothstep(0.8, 1.5, crease) * 0.7 : smoothstep(0.08, 0.35, crease);
+        float cosT = clamp(dot(-rd, n), 0.0, 1.0);
+        float fres = pow(1.0 - cosT, 2.0);
+        float film = 1.0 - cosT;          // thin film: the hue follows the viewing angle
+        float lit = sunLit(p) * max(dot(n, SUN), 0.0);
+        float nearC = clutter(p + n * 0.5);
+        if (lit > 0.001 && mat != 6.0) lit *= treeShadow(p + n * 0.6) * clutShadow(p + n * 0.6);
+        // Light through the glass carries a faint rainbow, like a thin film on the panes.
+        vec3 sun = sunC * lit * mix(vec3(1.0), irid(dot(p, vec3(0.004, 0.006, 0.003)) + uHue), 0.12);
+        float nearWin = 0.85 + 0.45 * exp(-(p.x + RX) / 140.0);
+        if (mat == 1.0) {
+            vec3 lc = leafCol(uHue + gMini * 0.4 + dot(p, vec3(0.008, 0.012, 0.005)) + 2.2 * film
+                              + 0.15 * dot(n, vec3(0.6, 0.3, -0.5)) + uTime * 0.02);
+            col = lc * (0.8 + 0.5 * lit) + irid(uHue + 3.0 * film + 0.3) * fres * 0.45;   // rainbow sheen at grazing angles
+            edge *= 0.7;
+        } else if (mat == 2.0) {
+            col = mix(vec3(0.72, 0.7, 0.8), irid(uHue + 0.3 + gMini * 0.3 + 2.5 * film), 0.4 + gMini * 0.15) * (amb * 1.6 + sun * 0.8)
+                + irid(uHue + 2.8 * film) * fres * 0.15;
+        } else if (mat == 3.0) {
+            col = uInk * 1.3 + sun * 0.08;
+        } else if (mat == 4.0) {
+            col = vec3(0.9, 0.88, 0.92) * (amb * 1.3 * nearWin + sun);
+        } else if (mat == 5.0) {
+            // Surfaces of another gravity carry their own color, as if lit from their own sky.
+            vec3 alb = mix(vec3(0.92), irid(uHue + 0.55 + p.y * 0.006 + p.z * 0.004 + 2.4 * film), 0.8);
+            col = alb * (amb * 1.4 + 0.3 + sun) + irid(uHue + 3.0 * film) * fres * 0.25;
+        } else if (mat == 8.0) {
+            vec3 hc = hash3(dot(floor(p.xz / 26.0 + 0.5), vec2(17.0, 131.0)) + 3.0);
+            vec3 alb = mix(vec3(0.9, 0.88, 0.94), irid(uHue + hc.z * 2.0 + p.y * 0.02), 0.18 + 0.3 * step(0.8, hc.y));
+            col = alb * (amb * 1.3 * nearWin + sun);
+        } else if (mat == 6.0) {
+            col = mix(mix(uSkyLow, vec3(1.0), 0.5), irid(uHue + dot(n, vec3(0.3, 0.5, 0.2))), 0.12) * (0.72 + 0.35 * max(dot(n, SUN), 0.0));
+        } else {
+            vec3 alb = n.y > 0.5 ? vec3(0.97, 0.86, 0.84) : n.y < -0.5 ? vec3(0.62, 0.6, 0.76) : vec3(0.7, 0.72, 0.86);
+            col = alb * (amb * nearWin + sun);
+            if (n.y > 0.5) col *= 0.55 + 0.45 * smoothstep(0.0, 5.0, nearC);   // contact shadow by the blocks
+        }
+        if (mat == 6.0 || t > tExit + 1.0) {
+            fog = 1.0 - exp(-pow(max(t - tExit, 0.0) * 0.0032, 2.0));
+            fog = max(fog, smoothstep(FAR * 0.6, FAR, t));
+            col = mix(col, sky(rd), fog);
+        } else {
+            col = mix(col, amb * 1.3, (1.0 - exp(-t * 0.0012)) * 0.6);   // a little indoor depth haze
+        }
+        solid = 1.0 - fog;
+        col = mix(col, uInk * 0.5, edge * solid * 0.55);
+    } else {
+        col = sky(rd);
+        t = FAR;
+    }
+    if (tGraze < t - 0.4) {
+        float sil = smoothstep(px * 1.5, px * 0.4, minR);
+        col = mix(col, uInk * 0.5, sil * 0.5 * (tGraze < tExit ? 1.0 : 0.4));
+    }
+    // Light shafts: where the view ray passes through sunlight from the window, the air glows.
+    // Analytic window test at a few jittered points, no marching; strongest looking toward the sun.
+    float tIn = min(t, tExit);
+    float jit = fract(52.9829189 * fract(dot(gl_FragCoord.xy, vec2(0.06711056, 0.00583715))));   // even, low-grain noise
+    float shaft = 0.0;
+    for (int i = 0; i < 14; i++) shaft += sunAir(ro + rd * ((float(i) + jit) / 14.0 * tIn));
+    shaft *= (1.0 - exp(-tIn * 0.003)) / 14.0;
+    col += sunC * shaft * (0.3 + 0.7 * pow(max(dot(rd, SUN), 0.0), 6.0)) * (t > tExit ? 0.3 : 1.1);
+    // Leaves fall upward: tiny cubes drift up through the room toward the ceiling. Each is an exact
+    // ray-box hit in its own turning frame; its thin-film color shifts as it turns, it glints
+    // when a face catches the sun, and a soft halo blooms around it.
+    float tP = t, pa = 0.0;
+    vec3 pc = vec3(0.0), glow = vec3(0.0);
+    for (int i = 0; i < 40; i++) {
+        vec3 h = hash3(float(i) * 7.31 + 1.7);
+        float life = fract(uTime * (0.025 + 0.02 * h.y) + h.z);
+        vec3 lp = vec3((h.x - 0.5) * 250.0 + 4.0 * sin(uTime * 0.6 + h.y * 6.3),
+                       12.0 + life * 140.0,
+                       -160.0 + h.y * 255.0 + 4.0 * cos(uTime * 0.5 + h.x * 6.3));
+        vec3 o = ro - lp;
+        float b = dot(o, rd);
+        if (-b < 1.0 || -b > t) continue;
+        float perp = dot(o, o) - b * b;
+        float fade = smoothstep(0.0, 0.12, life) * smoothstep(1.0, 0.8, life);
+        float twinkle = 0.75 + 0.25 * sin(uTime * 3.0 + h.z * 40.0);
+        vec3 base = leafCol(uHue + h.x * 0.6 + uTime * 0.25);
+        float rg = 0.6 - b * px * 4.0;               // halo about four pixels wide at any distance
+        glow += base * fade * twinkle * 0.45 * exp(-perp / (rg * rg));
+        if (perp > 1.5 || -b > tP) continue;          // misses the cube's bounding sphere
+        float a1 = uTime * (0.6 + h.x) + h.z * 6.3, a2 = uTime * (0.4 + h.y) + h.x * 6.3;
+        mat2 ry = mat2(cos(a1), sin(a1), -sin(a1), cos(a1)), rx = mat2(cos(a2), sin(a2), -sin(a2), cos(a2));
+        vec3 dd = rd;
+        o.xz = ry * o.xz; dd.xz = ry * dd.xz;
+        o.yz = rx * o.yz; dd.yz = rx * dd.yz;
+        vec3 m = 1.0 / dd, nn = m * o, k = abs(m) * 0.7;
+        vec3 t1 = -nn - k, t2 = -nn + k;
+        float tN = max(max(t1.x, t1.y), t1.z), tF = min(min(t2.x, t2.y), t2.z);
+        if (tN > tF || tN < 1.0 || tN > tP) continue;
+        tP = tN;
+        vec3 nl = -sign(dd) * step(t1.yzx, t1.xyz) * step(t1.zxy, t1.xyz);
+        nl.yz = nl.yz * rx;              // back to world: the transpose undoes each turn
+        nl.xz = nl.xz * ry;
+        vec3 hl = abs(o + dd * tN);
+        float mid = hl.x + hl.y + hl.z - max(hl.x, max(hl.y, hl.z)) - min(hl.x, min(hl.y, hl.z));
+        pc = leafCol(uHue + h.x * 0.6 + uTime * 0.25 + dot(nl, rd) * 0.7 + nl.y * 0.25) * (0.85 + 0.35 * max(dot(nl, SUN), 0.0)) * 1.25;
+        pc += pow(max(dot(reflect(rd, nl), SUN), 0.0), 12.0) * 1.2;
+        pc = mix(pc, uInk * 0.5, smoothstep(0.86, 0.98, mid / 0.7) * 0.35);
+        pa = fade;
+    }
+    col = mix(col, pc, pa) + glow;
+    // Bloom: a soft lift of everything already bright, mostly the sunlit floor and the canopy.
+    col += max(col - 0.75, 0.0) * 0.45;
+    col *= 1.0 - 0.06 * dot(uv, uv);
+    // Split toning: shadows lean cool indigo, highlights warm peach.
+    float lum = dot(col, vec3(0.299, 0.587, 0.114));
+    col *= mix(vec3(0.93, 0.95, 1.08), vec3(1.06, 1.0, 0.92), smoothstep(0.1, 0.9, lum));
+    // Ordered dither to a few levels per channel: gradients turn into a fine printed pattern.
+    col = floor(col * 4.0 + bayer8(gl_FragCoord.xy / uCell)) / 4.0;
+    gl_FragColor = vec4(col, 1.0);
+}`;
+
+    function compile(type, src) {
+        const s = gl.createShader(type);
+        gl.shaderSource(s, src);
+        gl.compileShader(s);
+        if (!gl.getShaderParameter(s, gl.COMPILE_STATUS)) throw new Error(gl.getShaderInfoLog(s));
+        return s;
+    }
+
+    let prog;
+    try {
+        prog = gl.createProgram();
+        gl.attachShader(prog, compile(gl.VERTEX_SHADER, VERT));
+        gl.attachShader(prog, compile(gl.FRAGMENT_SHADER, FRAG));
+        gl.linkProgram(prog);
+        if (!gl.getProgramParameter(prog, gl.LINK_STATUS)) throw new Error(gl.getProgramInfoLog(prog));
+    } catch (err) {
+        console.warn('World shader failed, using the flat background instead.', err);
+        document.documentElement.classList.add('no-webgl');
+        return;
+    }
+    gl.useProgram(prog);
+
+    const buf = gl.createBuffer();
+    gl.bindBuffer(gl.ARRAY_BUFFER, buf);
+    gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, 3, -1, -1, 3]), gl.STATIC_DRAW);
+    const loc = gl.getAttribLocation(prog, 'a');
+    gl.enableVertexAttribArray(loc);
+    gl.vertexAttribPointer(loc, 2, gl.FLOAT, false, 0, 0);
+
+    const U = {};
+    ['uRes', 'uCell', 'uTree', 'uPos', 'uTgt', 'uRoll', 'uHue', 'uTime', 'uSkyTop', 'uSkyLow', 'uInk'].forEach((n) => { U[n] = gl.getUniformLocation(prog, n); });
+
+    // One palette per gravity direction: sky top, sky low, ink, canopy hue shift.
+    const hex = (h) => [1, 3, 5].map((i) => parseInt(h.slice(i, i + 2), 16) / 255);
+    const PALETTES = [
+        ['#f2a06a', '#f8eee2', '#1c2138', 0.0],
+        ['#c99ae9', '#fbf8fe', '#1d1a33', 0.25],
+        ['#7fd4c2', '#f7fdfa', '#18282e', 0.5],
+        ['#f28a9c', '#fff8f6', '#2a1b26', 0.75],
+    ].map((p) => [hex(p[0]), hex(p[1]), hex(p[2]), [p[3]]]);
+
+    const CAM = { x: 40, y: 20, z: 110 };   // near the room's back corner, glass wall on the left
+    const TREE = [0, 0, 0];                  // main tree position; set per layout
+    const target = { yaw: 0, pitch: 0, lift: 0, roll: 0, pal: 0, px: 0, py: 0 };
+    const cur = Object.assign({}, target);
+    let look = { x: 0, y: 0 };      // mouse or tilt, -1..1
+    let scale = coarse ? 0.55 : 0.75;
+    const maxScale = coarse ? 0.75 : 1.0;
+
+    function resize() {
+        const dpr = Math.min(window.devicePixelRatio || 1, 2);
+        canvas.width = Math.max(1, Math.round(innerWidth * dpr * scale));
+        canvas.height = Math.max(1, Math.round(innerHeight * dpr * scale));
+        gl.viewport(0, 0, canvas.width, canvas.height);
+    }
+
+    function palette(v) {
+        const n = PALETTES.length;
+        const i = ((Math.floor(v) % n) + n) % n;
+        const j = (i + 1) % n;
+        const f = v - Math.floor(v);
+        return [0, 1, 2, 3].map((k) => PALETTES[i][k].map((c, m) => c + (PALETTES[j][k][m] - c) * f));
+    }
+
+    function draw() {
+        gl.uniform2f(U.uRes, canvas.width, canvas.height);
+        // Dither cells about one CSS pixel wide, in whole canvas pixels so the pattern stays regular.
+        gl.uniform1f(U.uCell, Math.max(1, Math.round(canvas.width / innerWidth)));
+        // Parallax: slide sideways (along the camera's right) and up with the mouse or tilt.
+        const x = CAM.x - Math.cos(cur.yaw) * cur.px, z = CAM.z + Math.sin(cur.yaw) * cur.px;
+        const y = CAM.y + cur.lift + cur.py, cp = Math.cos(cur.pitch);
+        gl.uniform3f(U.uPos, x, y, z);
+        gl.uniform3f(U.uTree, TREE[0], TREE[1], TREE[2]);
+        gl.uniform3f(U.uTgt, x + Math.sin(cur.yaw) * cp * 20, y + Math.sin(cur.pitch) * 20, z + Math.cos(cur.yaw) * cp * 20);
+        gl.uniform1f(U.uRoll, cur.roll);
+        const [top, low, ink, hue] = palette(cur.pal);
+        gl.uniform3fv(U.uSkyTop, top);
+        gl.uniform3fv(U.uSkyLow, low);
+        gl.uniform3fv(U.uInk, ink);
+        gl.uniform1f(U.uHue, hue[0]);
+        gl.uniform1f(U.uTime, reduceMotion ? 0 : (performance.now() - t0) / 1000);
+        gl.drawArrays(gl.TRIANGLES, 0, 3);
+    }
+
+    // Ease toward the target; between moves keep a slow ambient shimmer at about 30 fps.
+    const t0 = performance.now();
+    const ambient = !reduceMotion;
+    let raf = 0, last = 0, lastDraw = 0, slow = 0, fast = 0;
+    function frame(now) {
+        raf = 0;
+        const dt = last ? Math.min(now - last, 100) : 16;
+        last = now;
+        const k = reduceMotion ? 1 : 1 - Math.pow(0.0015, dt / 1000);
+        let moving = false;
+        for (const key of ['yaw', 'pitch', 'lift', 'roll', 'pal', 'px', 'py']) {
+            const diff = target[key] - cur[key];
+            cur[key] += diff * k;
+            if (Math.abs(diff) > 0.0005) moving = true;
+        }
+        if (moving || now - lastDraw > 32) { draw(); lastDraw = now; }
+        // Adapt resolution to keep it smooth on slower GPUs.
+        if (dt > 40) { slow++; fast = 0; } else if (dt < 14) { fast++; slow = 0; } else { slow = fast = 0; }
+        if (slow > 6 && scale > 0.3) { scale *= 0.85; slow = 0; resize(); }
+        if (fast > 90 && scale < maxScale) { scale = Math.min(maxScale, scale * 1.1); fast = 0; resize(); }
+        if ((moving || ambient) && !document.hidden) raf = requestAnimationFrame(frame);
+        else last = 0;
+    }
+    function kick() { if (!raf) raf = requestAnimationFrame(frame); }
+
+    function updateTarget() {
+        // Scrolling rises and tips the view down toward the floor; mouse or tilt looks around.
+        const progress = window.scrollY / Math.max(1, document.documentElement.scrollHeight - innerHeight);
+        const portrait = Math.max(0, 1 - innerWidth / innerHeight);
+        // Wide screens use a longer lens (FOCAL in the shader), so step back from the tree.
+        // Phones step back too, with a wider lens, so both trees fit side by side.
+        const aspect = innerWidth / innerHeight;
+        const wide = Math.min(1, Math.max(0, (aspect - 0.8) / 0.7));
+        const narrow = Math.min(1, Math.max(0, (0.8 - aspect) / 0.35));
+        CAM.x = 40 + 20 * wide + 20 * narrow;
+        CAM.z = 110 + 40 * wide + 40 * narrow;
+        // Wide screens: slide the tree straight screen-left, toward the window, so it stands near the
+        // left edge of the centered panels and balances the hanging tree on the right.
+        TREE[0] = -50 * wide;
+        TREE[2] = 37 * wide;
+        target.yaw = -2.70 + wide * 0.195 - narrow * 0.03 - portrait * 0.05 - look.x * 0.3;
+        target.pitch = 0.36 - wide * 0.12 + narrow * 0.09 - progress * 0.3 + look.y * 0.15;
+        target.lift = progress * 64;
+        target.px = look.x * 10;
+        target.py = look.y * 6;
+    }
+
+    if (!reduceMotion) {
+        window.addEventListener('pointermove', (e) => {
+            if (e.pointerType !== 'mouse') return;
+            look = { x: e.clientX / innerWidth * 2 - 1, y: -(e.clientY / innerHeight * 2 - 1) };
+            updateTarget();
+            kick();
+        }, { passive: true });
+
+        // Device tilt: relative to how the phone was held when tilt started.
+        let base = null;
+        const onTilt = (e) => {
+            if (e.beta == null || e.gamma == null) return;
+            if (!base) base = { b: e.beta, g: e.gamma };
+            const clamp = (v) => Math.max(-1, Math.min(1, v));
+            look = { x: clamp((e.gamma - base.g) / 25), y: clamp(-(e.beta - base.b) / 25) };
+            updateTarget();
+            kick();
+        };
+        const motionBtn = document.querySelector('.motion');
+        const DOE = window.DeviceOrientationEvent;
+        if (DOE && coarse && typeof DOE.requestPermission === 'function') {
+            // iOS asks for permission, which needs a tap.
+            if (motionBtn) {
+                motionBtn.hidden = false;
+                motionBtn.addEventListener('click', () => {
+                    DOE.requestPermission().then((state) => {
+                        if (state === 'granted') {
+                            window.addEventListener('deviceorientation', onTilt);
+                            motionBtn.hidden = true;
+                        }
+                    }).catch(() => {});
+                });
+            }
+        } else if (DOE && coarse) {
+            window.addEventListener('deviceorientation', onTilt);
+        }
+    }
+
+    window.addEventListener('scroll', () => { updateTarget(); kick(); }, { passive: true });
+
+    const gravityBtn = document.querySelector('.gravity');
+    if (gravityBtn) {
+        gravityBtn.addEventListener('click', () => {
+            target.roll += Math.PI / 2;
+            target.pal += 1;
+            kick();
+        });
+    }
+
+    let resizeTimer = 0;
+    window.addEventListener('resize', () => {
+        clearTimeout(resizeTimer);
+        resizeTimer = setTimeout(() => { resize(); updateTarget(); kick(); }, 120);
+    });
+    document.addEventListener('visibilitychange', () => { if (!document.hidden) kick(); });
+    canvas.addEventListener('webglcontextlost', (e) => { e.preventDefault(); document.documentElement.classList.add('no-webgl'); });
+
+    updateTarget();
+    Object.assign(cur, target);
+    resize();
+    kick();
+})();
