@@ -807,7 +807,7 @@ void main() { gl_FragColor = vec4(softLook(uSoft, gl_FragCoord.xy / uRes, uSoftR
         leaves(time);
         const cam = camOf(cur);
         const prevCam = lastCam || cam;
-        let fade = 0, hist = null, softMix = 0, blend = 0, view = cam;   // view: the camera a pass draws from
+        let fade = 0, hist = null, softMix = 0, blend = 0, view = cam, shown = false;   // view: the camera a pass draws from
         const run = (U, T, rows, tm) => {
             const w = T ? T.w : canvas.width, h = T ? T.h : canvas.height;
             gl.bindFramebuffer(gl.FRAMEBUFFER, T ? T.fbo : null);
@@ -847,8 +847,9 @@ void main() { gl_FragColor = vec4(softLook(uSoft, gl_FragCoord.xy / uRes, uSoftR
         let heavy = !roomPass;
         if (roomPass) {
             // Where the camera will stop, and whether it is landing: within about 10 CSS pixels of there, heading to
-            // a place that has held still for a moment. Then sharpen for that place instead of redrawing the rough room: the reused
-            // sharp frame covers those last pixels, and the new one is ready about when the camera stops.
+            // a place that has held still for a moment. Then also sharpen for that place, so the new frame is ready about
+            // when the camera stops. The rough room is still redrawn: soft frames check the reused sharp frame against it,
+            // and one a few pixels behind let its stale copy through beside every edge (window frames doubled).
             const dest = tiltGoal ? updateTarget(tiltGoal, { ...target }) : target;
             const destCam = camOf(dest);
             if (!sameCam(destCam, lastDest)) destSince = performance.now();
@@ -857,13 +858,15 @@ void main() { gl_FragColor = vec4(softLook(uSoft, gl_FragCoord.xy / uRes, uSoftR
             const left = (Math.abs(dest.yaw - cur.yaw) + Math.abs(dest.pitch - cur.pitch) + Math.abs(dest.roll - cur.roll)
                 + (Math.abs(dest.px - cur.px) + Math.abs(dest.py - cur.py) + Math.abs(dest.lift - cur.lift)) / 40) * canvas.clientHeight * 0.6;
             const landing = moving && warp && steady && left < 10 && Math.abs(dest.pal - cur.pal) < 0.002;
-            if ((moving && !landing) || stale) {
+            const sharpen = landing || (!moving && !stale);
+            if (moving || stale) {
                 // Rough at the sharp frame's room time, so the two match where they meet.
                 run(roomPass, rough, null, roomTime);
                 if (moving && !landing) { band = 0; sharpDone = false; }
                 stale = false;
                 heavy = true;
-            } else {
+            }
+            if (sharpen) {
                 const back = sharps[front === sharps[0] ? 1 : 0];
                 // The finished or half-done frame is for another place: start over.
                 if (sharpDone ? !sameCam(front.cam, destCam) : band > 0 && !sameCam(back.cam, destCam)) { band = 0; sharpDone = false; }
@@ -881,12 +884,15 @@ void main() { gl_FragColor = vec4(softLook(uSoft, gl_FragCoord.xy / uRes, uSoftR
                     heavy = 'band';   // a room pass, but not one the resolution tuning should judge
                 }
             }
-            // Soft frames warp the newest sharp frame to the view. A finished one shows as is (warped while the
-            // camera finishes landing on it), fading in from the last soft frame.
+            // Soft frames warp the newest sharp frame to the view. A finished one shows as is once the camera is within
+            // half a pixel of where it was made for, fading in from the last soft frame. Fading in sooner left that soft
+            // frame behind while the camera went on, and the fade showed both images apart (window frames doubled).
+            shown = sharpDone && left < 0.5;
+            if (sharpDone && !shown) sharpAt = performance.now();   // the fade starts on arrival
             const f = Math.min(1, (performance.now() - sharpAt) / FADE);
-            fade = sharpDone && front ? f * f * (3 - 2 * f) : 0;
-            hist = !warp ? null : !sharpDone || moving ? front : null;
-            blend = sharpDone && !hist ? 1 : 0;
+            fade = shown ? f * f * (3 - 2 * f) : 0;
+            hist = warp && !shown ? front : null;
+            blend = shown ? 1 : 0;
             gl.activeTexture(gl.TEXTURE2);
             gl.bindTexture(gl.TEXTURE_2D, hist ? hist.tex : rough.tex);
             gl.activeTexture(gl.TEXTURE1);
@@ -896,7 +902,7 @@ void main() { gl_FragColor = vec4(softLook(uSoft, gl_FragCoord.xy / uRes, uSoftR
         }
         // Moving or sharpening: finish at half size and spread it over the screen, soft. Once the sharp frame is
         // in, finish at full size, fading out of the last soft frame while the sharp one fades in.
-        const soft = roomPass && !sharpDone;
+        const soft = roomPass && !shown;
         if (roomPass) {
             softMix = 1 - fade;
             gl.activeTexture(gl.TEXTURE3);
@@ -1070,6 +1076,16 @@ void main() { gl_FragColor = vec4(softLook(uSoft, gl_FragCoord.xy / uRes, uSoftR
             target.roll += Math.PI / 2;
             target.pal += 1;
             kick();
+        });
+    }
+
+    const viewBtn = document.querySelector('.view');
+    if (viewBtn) {
+        viewBtn.hidden = false;   // only once there is a background to look at
+        viewBtn.addEventListener('click', () => {
+            const off = document.documentElement.classList.toggle('cards-off');
+            viewBtn.textContent = off ? 'Show' : 'Hide';
+            viewBtn.setAttribute('aria-label', off ? 'Show the profile cards' : 'Hide the profile cards to see the background');
         });
     }
 

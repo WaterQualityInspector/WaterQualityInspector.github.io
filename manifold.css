@@ -139,6 +139,18 @@ a:hover {
     background: var(--glass-strong);
 }
 
+/* "Hide" leaves the background on its own. The page keeps its length, so scrolling still moves the camera. */
+main,
+footer {
+    transition: opacity 0.3s, visibility 0.3s;
+}
+
+.cards-off main,
+.cards-off footer {
+    opacity: 0;
+    visibility: hidden;
+}
+
 /* Panels */
 main.container {
     display: grid;
