@@ -765,6 +765,10 @@ void main() { gl_FragColor = vec4(softLook(uSoft, gl_FragCoord.xy / uRes, uSoftR
     const sameCam = (a, b) => !!a && !!b && Math.abs(a.roll - b.roll) < 1e-5
         && [0, 1, 2].every((i) => Math.abs(a.pos[i] - b.pos[i]) < 1e-4 && Math.abs(a.tgt[i] - b.tgt[i]) < 1e-4);
     let stale = lite, band = 0, sharpDone = false, sharpAt = 0;   // stale: the rough room needs a redraw
+    // Phones: a move away from the still, sharp frame first fades the dithered look in over LEAD ms, with the
+    // camera held, so the sharp frame never drops to the dithered one in a single frame.
+    const LEAD = 250;
+    let leadAt = 0, lastShown = false, lastSoftMix = 1;
     // The room pass always draws at one moment: the canopy's color cycle, the sky's sheen and the tumbling shapes
     // outside change with time, and phones redraw the room only for a new sharp frame, so each one jumped ahead.
     const ROOM_TIME = 0;
@@ -831,7 +835,7 @@ void main() { gl_FragColor = vec4(softLook(uSoft, gl_FragCoord.xy / uRes, uSoftR
     }
 
     // Returns true if a heavy pass ran (one that marches the room), 'band' for a sharpening band, else false.
-    function draw(moving) {
+    function draw(moving, lead = null) {   // lead: 0 to 1 while held for the lead-in
         const [top, low, ink, hue] = palette(cur.pal);
         const time = reduceMotion ? 0 : (performance.now() - t0) / 1000;
         leaves(time);
@@ -881,7 +885,8 @@ void main() { gl_FragColor = vec4(softLook(uSoft, gl_FragCoord.xy / uRes, uSoftR
             // a place that has held still for a moment. Then also sharpen for that place, so the new frame is ready about
             // when the camera stops. The rough room is still redrawn: soft frames check the reused sharp frame against it,
             // and one a few pixels behind let its stale copy through beside every edge (window frames doubled).
-            const dest = tiltGoal ? updateTarget(tiltGoal, { ...target }) : target;
+            // Held for the lead-in: the camera stays put, so the sharp frame stays current and shown.
+            const dest = lead !== null ? cur : tiltGoal ? updateTarget(tiltGoal, { ...target }) : target;
             const destCam = camOf(dest);
             if (!sameCam(destCam, lastDest)) destSince = performance.now();
             lastDest = destCam;
@@ -941,7 +946,9 @@ void main() { gl_FragColor = vec4(softLook(uSoft, gl_FragCoord.xy / uRes, uSoftR
         // in, finish at full size, fading out of the last soft frame while the sharp one fades in.
         const soft = roomPass && !shown;
         if (roomPass) {
-            softMix = 1 - fade;
+            softMix = Math.max(1 - fade, lead || 0);
+            lastShown = shown;
+            lastSoftMix = softMix;
             gl.activeTexture(gl.TEXTURE3);
             gl.bindTexture(gl.TEXTURE_2D, soft ? rough.tex : softFrame.tex);   // never read the frame being drawn into
         }
@@ -949,6 +956,13 @@ void main() { gl_FragColor = vec4(softLook(uSoft, gl_FragCoord.xy / uRes, uSoftR
             run(finishPass, softFrame, null, time);
             gl.bindTexture(gl.TEXTURE_2D, softFrame.tex);
             run(blitPass, null, null, time);
+        } else if (lead > 0) {
+            // Lead-in: draw this view's soft frame from the sharp one, then mix it in at full size. At a mix of 1 this
+            // is exactly the blit above, so the move picks up from it without a jump.
+            gl.bindTexture(gl.TEXTURE_2D, rough.tex);
+            run(finishPass, softFrame, null, time);
+            gl.bindTexture(gl.TEXTURE_2D, softFrame.tex);
+            run(finishPass, null, null, time);
         } else run(finishPass, null, null, time);
         gl.activeTexture(gl.TEXTURE0);
         lastCam = cam;
@@ -975,15 +989,27 @@ void main() { gl_FragColor = vec4(softLook(uSoft, gl_FragCoord.xy / uRes, uSoftR
         last = now;
         const k = reduceMotion ? 1 : 1 - Math.pow(0.0015, dt / 1000);
         let moving = false;
+        if (roomPass && lastShown && !leadAt) {
+            const wants = (tiltGoal && glide && performance.now() - glide.at < GLIDE)
+                || ['yaw', 'pitch', 'lift', 'roll', 'pal', 'px', 'py'].some((key) => Math.abs(target[key] - cur[key]) > 0.0005);
+            if (wants) leadAt = now - lastSoftMix * LEAD;   // mid-way through a fade to sharp: start from where it is
+        }
+        let lead = 0, hold = false;
+        if (leadAt) {
+            lead = Math.min(1, (now - leadAt) / LEAD);
+            hold = lead < 1;
+            if (!hold) leadAt = 0;
+            else if (glide) glide.at += dt;   // the tilt glide waits too
+        }
         if (tiltGoal) {
             // Cubic ease-out: full speed at the start, slowing smoothly to a stop exactly at the goal after GLIDE ms.
             // An exponential glide never quite arrives: its tail crept on, and cutting the tail showed as a snap.
             const u = Math.min(1, Math.max(0, (performance.now() - glide.at) / GLIDE)), e = (1 - u) ** 3;
             look = { x: tiltGoal.x + (glide.from.x - tiltGoal.x) * e, y: tiltGoal.y + (glide.from.y - tiltGoal.y) * e };
-            if (u < 1) moving = true;
+            if (u < 1 && !hold) moving = true;
             updateTarget();
         }
-        for (const key of ['yaw', 'pitch', 'lift', 'roll', 'pal', 'px', 'py']) {
+        if (!hold) for (const key of ['yaw', 'pitch', 'lift', 'roll', 'pal', 'px', 'py']) {
             const diff = target[key] - cur[key];
             // Within about a quarter pixel, land: the camera counts as still and the sharp frame can start.
             if (Math.abs(diff) > 0.0005) { cur[key] += diff * k; moving = true; } else cur[key] = target[key];
@@ -997,13 +1023,13 @@ void main() { gl_FragColor = vec4(softLook(uSoft, gl_FragCoord.xy / uRes, uSoftR
         }
         heavy = false;
         const sharpening = roomPass && (!sharpDone || now - sharpAt < FADE + 50);
-        if (moving || stale || sharpening || now - lastDraw > gap) { heavy = draw(moving); lastDraw = now; draws++; if (heavy) rooms++; }
+        if (moving || stale || sharpening || hold || now - lastDraw > gap) { heavy = draw(moving, hold ? lead : null); lastDraw = now; draws++; if (heavy) rooms++; }
         if (meter && now - meterAt > 1000) {
             const per = (n) => Math.round(n * 1000 / (now - meterAt));
             meter.textContent = `${per(draws)} fps${roomPass ? ` (room ${per(rooms)})` : ''} · ${canvas.width}×${canvas.height} · scale ${scale.toFixed(2)}${roomPass ? (sharpDone ? ' · sharp' : ' · rough') + (warp ? '' : ' · no warp') : ''}${ambient ? '' : ' · still'} · ${gpu}`;
             draws = rooms = 0; meterAt = now;
         }
-        if ((moving || ambient || sharpening) && !document.hidden) raf = requestAnimationFrame(frame);
+        if ((moving || ambient || sharpening || hold) && !document.hidden) raf = requestAnimationFrame(frame);
         else last = 0;
     }
     function kick() { if (!raf) raf = requestAnimationFrame(frame); }
