@@ -39,7 +39,7 @@ vec3 softUp(sampler2D s, vec2 uv, vec2 res) {   // four bilinear taps a texel ap
 // with half the color levels' worth of dither on cells twice the size, and red and blue a little out of
 // register toward the edges. Settling refines it into the fine print.
 vec3 softLook(sampler2D s, vec2 uv, vec2 res, float cell) {
-    vec3 c = softUp(s, uv, res);
+    vec3 c = softUp(s, uv, res / 1.4);   // taps a little wider than the plain upscale: softer stair-steps
     vec2 f = (uv - 0.5) * 4.0 / res;   // the fringe: about two texels at the screen's edge
     c.r = mix(c.r, texture2D(s, uv + f).r, 0.8);
     c.b = mix(c.b, texture2D(s, uv - f).b, 0.8);
@@ -970,19 +970,39 @@ void main() { gl_FragColor = vec4(softLook(uSoft, gl_FragCoord.xy / uRes, uSoftR
     // Device tilt, like a camera gimbal: relative to a center that starts where the phone was held,
     // and that the phone drags along once it turns past the range, so turning back moves the view at once.
     const RANGE = 25;   // degrees of tilt for the full look
-    let base = null;
-    const follow = (k, v) => {
-        const d = v - base[k];
-        if (Math.abs(d) > RANGE) base[k] += d - Math.sign(d) * RANGE;
-        return (v - base[k]) / RANGE;
+    // The phone reports three angles (alpha, beta, gamma). Near upright they flip and swing for tiny moves
+    // (gimbal lock), so work with the rotation they describe instead, which has no such points: a 3x3
+    // matrix, device to earth, row by row. The view follows where the back of the phone points, measured
+    // against a reference rotation; turning the phone in the screen's plane does nothing.
+    const rad = Math.PI / 180;
+    const rotation = (a, b, g) => {   // Z-X'-Y'' as the DeviceOrientation spec defines them
+        const ca = Math.cos(a), sa = Math.sin(a), cb = Math.cos(b), sb = Math.sin(b), cg = Math.cos(g), sg = Math.sin(g);
+        return [ca * cg - sa * sb * sg, -sa * cb, ca * sg + sa * sb * cg,
+                sa * cg + ca * sb * sg, ca * cb, sa * sg - ca * sb * cg,
+                -cb * sg, sb, cb * cg];
+    };
+    const mul = (A, B) => [0, 1, 2].flatMap((i) => [0, 1, 2].map((j) => A[3 * i] * B[j] + A[3 * i + 1] * B[3 + j] + A[3 * i + 2] * B[6 + j]));
+    const turnY = (r) => [Math.cos(r), 0, Math.sin(r), 0, 1, 0, -Math.sin(r), 0, Math.cos(r)];   // about the device's up axis
+    const turnX = (r) => [1, 0, 0, 0, Math.cos(r), -Math.sin(r), 0, Math.sin(r), Math.cos(r)];   // about its right axis
+    let ref = null;   // the rotation the view is centered on
+    const aim = (R) => {   // where the back of the phone (0, 0, -1) points, in ref's frame: [yaw, pitch] in degrees
+        const v = [0, 1, 2].map((i) => -(ref[i] * R[2] + ref[3 + i] * R[5] + ref[6 + i] * R[8]));
+        return [Math.atan2(v[0], -v[2]) / rad, Math.atan2(v[1], Math.hypot(v[0], v[2])) / rad];
+    };
+    const tiltLook = (e) => {
+        const R = rotation((e.alpha || 0) * rad, e.beta * rad, e.gamma * rad);
+        if (!ref) ref = R;
+        // Like a camera gimbal: past RANGE, turn the reference along so the view stays at the edge.
+        let [yaw, pitch] = aim(R);
+        if (Math.abs(yaw) > RANGE) { ref = mul(ref, turnY((Math.sign(yaw) * RANGE - yaw) * rad)); [yaw, pitch] = aim(R); }
+        if (Math.abs(pitch) > RANGE) { ref = mul(ref, turnX((pitch - Math.sign(pitch) * RANGE) * rad)); [yaw, pitch] = aim(R); }
+        const clamp = (v) => Math.max(-1, Math.min(1, v));
+        return { x: clamp(yaw / RANGE), y: clamp(pitch / RANGE) };
     };
     const onTilt = (e) => {
         if (e.beta == null || e.gamma == null) return;
-        if (!base) {
-            base = { b: e.beta, g: e.gamma };
-            if (motionBtn && !reduceMotion) motionBtn.hidden = true;
-        }
-        const next = { x: -follow('g', e.gamma), y: follow('b', e.beta) };
+        if (!ref && motionBtn && !reduceMotion) motionBtn.hidden = true;
+        const next = tiltLook(e);
         // Ignore changes under about 5 degrees: hand tremor would keep moving the camera and redrawing the room.
         const from = tiltGoal || look;
         if (Math.abs(next.x - from.x) < 5 / RANGE && Math.abs(next.y - from.y) < 5 / RANGE) return;
