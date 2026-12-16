@@ -15,23 +15,30 @@
     const coarse = matchMedia('(pointer: coarse)').matches;
     // Phones and tablets: fewer steps, samples and leaves, a lower resolution and half the frame rate.
     const lite = coarse;
+    const LEAVES = lite ? 20 : 40;
     const STEPS = lite ? 56 : 96;
 
     const VERT = 'attribute vec2 a;void main(){gl_Position=vec4(a,0.0,1.0);}';
 
-    const FRAG = `
+    const FRAG = (pass) => `
 precision highp float;
+#define PASS ${pass}           // 0: all in one; phones: 1 = the room into a texture, 2 = leaves and finish on top
 uniform vec2 uRes;
 uniform vec3 uPos, uTgt;
-uniform float uRoll, uHue, uTime, uCell;   // uCell: canvas pixels per dither cell
+uniform float uRoll, uHue, uTime, uCell;   // uCell: render pixels per CSS pixel; lines, halos and dither keep their on-screen size
 uniform vec3 uTree;         // where the main tree stands (wide screens move it toward the window)
 uniform vec3 uSkyTop, uSkyLow, uInk;
+#if PASS == 2
+uniform sampler2D uScene;   // the room from pass 1: color / 2, and distance / 600 in alpha
+#endif
 
 #define STEPS ${STEPS}
 #define TSHADOW ${lite ? 10 : 18}       // tree shadow steps
 #define TSHADOW_MIN ${lite ? '2.0' : '1.2'}
 #define SHAFTS ${lite ? 7 : 14}         // light shaft samples
-#define LEAVES ${lite ? 20 : 40}
+#define LEAVES ${LEAVES}
+#define DITHER ${lite ? '8.0' : '4.0'}         // color levels per channel
+uniform vec4 uLeafA[LEAVES], uLeafB[LEAVES];   // per leaf, from the page: position, halo; turn angles, color offset, fade
 ${lite ? '#define CLUT_SHADOW(x) 1.0' : '#define CLUT_SHADOW(x) clutShadow(x)'}
 #define FAR 900.0
 #define FOCAL (0.58 + 0.12 * clamp((uRes.x / uRes.y - 0.45) / 0.35, 0.0, 1.0) + 0.15 * clamp((uRes.x / uRes.y - 0.8) / 0.7, 0.0, 1.0))
@@ -302,7 +309,7 @@ float clutShadow(vec3 p) {
 // Creases show up as a non-zero Laplacian of the distance field; flat faces have none.
 // The same six probes, about one pixel apart, also give the normal.
 float creaseAt(vec3 p, float t, out vec3 n) {
-    float e = clamp(t * 1.0 / (uRes.y * FOCAL), 0.003, 1.5);
+    float e = clamp(t * max(uCell, 1.0) / (uRes.y * FOCAL), 0.003, 1.5);
     // A loop, not six calls: every map() call site inlines the whole scene, which phones choke on.
     vec3 g = vec3(0.0);
     float sum = 0.0;
@@ -359,7 +366,8 @@ void main() {
     vec3 rd = normalize(lens.x * r2 + lens.y * u2 + FOCAL * fw);
     vec3 ro = uPos;
 
-    float px = 0.9 * length(vec3(lens, FOCAL)) / (scr * FOCAL);
+    float px = max(uCell, 1.0) * 0.9 * length(vec3(lens, FOCAL)) / (scr * FOCAL);   // about one CSS pixel, as an angle
+#if PASS != 2
     float t = 0.05, d = 1e9, prevD = 1e9, prevT = 0.0, minR = 1e9, tGraze = FAR;
     bool hit = false;
     gInv = 1.0 / (rd + 1e-6);
@@ -466,28 +474,30 @@ void main() {
     for (int i = 0; i < SHAFTS; i++) shaft += sunAir(ro + rd * ((float(i) + jit) / float(SHAFTS) * tIn));
     shaft *= (1.0 - exp(-tIn * 0.003)) / float(SHAFTS);
     col += sunC * shaft * (0.3 + 0.7 * pow(max(dot(rd, SUN), 0.0), 6.0)) * (t > tExit ? 0.3 : 1.1);
+#else
+    vec4 sc = texture2D(uScene, gl_FragCoord.xy / uRes);
+    vec3 col = sc.rgb * 2.0;
+    float t = sc.a > 0.99 ? FAR : sc.a * 600.0;
+#endif
+#if PASS == 1
+    gl_FragColor = vec4(col * 0.5, min(t, 600.0) / 600.0);
+#else
     // Leaves fall upward: tiny cubes drift up through the room toward the ceiling. Each is an exact
     // ray-box hit in its own turning frame; its thin-film color shifts as it turns, it glints
     // when a face catches the sun, and a soft halo blooms around it.
     float tP = t, pa = 0.0;
     vec3 pc = vec3(0.0), glow = vec3(0.0);
     for (int i = 0; i < LEAVES; i++) {
-        vec3 h = hash3(float(i) * 7.31 + 1.7);
-        float life = fract(uTime * (0.025 + 0.02 * h.y) + h.z);
-        vec3 lp = vec3((h.x - 0.5) * 250.0 + 4.0 * sin(uTime * 0.6 + h.y * 6.3),
-                       12.0 + life * 140.0,
-                       -160.0 + h.y * 255.0 + 4.0 * cos(uTime * 0.5 + h.x * 6.3));
-        vec3 o = ro - lp;
+        vec4 A = uLeafA[i], B = uLeafB[i];
+        vec3 o = ro - A.xyz;
         float b = dot(o, rd);
         if (-b < 1.0 || -b > t) continue;
         float perp = dot(o, o) - b * b;
-        float fade = smoothstep(0.0, 0.12, life) * smoothstep(1.0, 0.8, life);
-        float twinkle = 0.75 + 0.25 * sin(uTime * 3.0 + h.z * 40.0);
-        vec3 base = leafCol(uHue + h.x * 0.6 + uTime * 0.25);
         float rg = 0.6 - b * px * 4.0;               // halo about four pixels wide at any distance
-        glow += base * fade * twinkle * 0.45 * exp(-perp / (rg * rg));
+        if (perp > 12.0 * rg * rg) continue;          // neither halo nor cube reaches this pixel
+        glow += leafCol(uHue + B.z * 0.6 + uTime * 0.25) * A.w * 0.45 * exp(-perp / (rg * rg));
         if (perp > 1.5 || -b > tP) continue;          // misses the cube's bounding sphere
-        float a1 = uTime * (0.6 + h.x) + h.z * 6.3, a2 = uTime * (0.4 + h.y) + h.x * 6.3;
+        float a1 = B.x, a2 = B.y;
         mat2 ry = mat2(cos(a1), sin(a1), -sin(a1), cos(a1)), rx = mat2(cos(a2), sin(a2), -sin(a2), cos(a2));
         vec3 dd = rd;
         o.xz = ry * o.xz; dd.xz = ry * dd.xz;
@@ -502,10 +512,10 @@ void main() {
         nl.xz = nl.xz * ry;
         vec3 hl = abs(o + dd * tN);
         float mid = hl.x + hl.y + hl.z - max(hl.x, max(hl.y, hl.z)) - min(hl.x, min(hl.y, hl.z));
-        pc = leafCol(uHue + h.x * 0.6 + uTime * 0.25 + dot(nl, rd) * 0.7 + nl.y * 0.25) * (0.85 + 0.35 * max(dot(nl, SUN), 0.0)) * 1.25;
+        pc = leafCol(uHue + B.z * 0.6 + uTime * 0.25 + dot(nl, rd) * 0.7 + nl.y * 0.25) * (0.85 + 0.35 * max(dot(nl, SUN), 0.0)) * 1.25;
         pc += pow(max(dot(reflect(rd, nl), SUN), 0.0), 12.0) * 1.2;
         pc = mix(pc, uInk * 0.5, smoothstep(0.86, 0.98, mid / 0.7) * 0.35);
-        pa = fade;
+        pa = B.w;
     }
     col = mix(col, pc, pa) + glow;
     // Bloom: a soft lift of everything already bright, mostly the sunlit floor and the canopy.
@@ -515,8 +525,9 @@ void main() {
     float lum = dot(col, vec3(0.299, 0.587, 0.114));
     col *= mix(vec3(0.93, 0.95, 1.08), vec3(1.06, 1.0, 0.92), smoothstep(0.1, 0.9, lum));
     // Ordered dither to a few levels per channel: gradients turn into a fine printed pattern.
-    col = floor(col * 4.0 + bayer8(gl_FragCoord.xy / uCell)) / 4.0;
+    col = floor(col * DITHER + bayer8(gl_FragCoord.xy / max(1.0, floor(uCell + 0.5)))) / DITHER;   // whole-pixel cells keep the pattern regular
     gl_FragColor = vec4(col, 1.0);
+#endif
 }`;
 
     function compile(type, src) {
@@ -527,29 +538,57 @@ void main() {
         return s;
     }
 
-    let prog;
-    try {
-        prog = gl.createProgram();
+    // Phones run two passes: the room into a texture, redrawn only when the camera moves, and a cheap
+    // pass on top of it every frame for the drifting leaves and the finish. Elsewhere one pass does all.
+    function program(pass) {
+        const prog = gl.createProgram();
         gl.attachShader(prog, compile(gl.VERTEX_SHADER, VERT));
-        gl.attachShader(prog, compile(gl.FRAGMENT_SHADER, FRAG));
+        gl.attachShader(prog, compile(gl.FRAGMENT_SHADER, FRAG(pass)));
+        gl.bindAttribLocation(prog, 0, 'a');
         gl.linkProgram(prog);
         if (!gl.getProgramParameter(prog, gl.LINK_STATUS)) throw new Error(gl.getProgramInfoLog(prog));
+        const U = { prog };
+        ['uRes', 'uCell', 'uTree', 'uPos', 'uTgt', 'uRoll', 'uHue', 'uTime', 'uSkyTop', 'uSkyLow', 'uInk', 'uLeafA', 'uLeafB'].forEach((n) => { U[n] = gl.getUniformLocation(prog, n); });
+        return U;
+    }
+    let roomPass = null, finishPass;
+    try {
+        if (lite) roomPass = program(1);
+        finishPass = program(lite ? 2 : 0);
     } catch (err) {
         console.warn('World shader failed, using the flat background instead.', err);
         document.documentElement.classList.add('no-webgl');
         return;
     }
-    gl.useProgram(prog);
 
     const buf = gl.createBuffer();
     gl.bindBuffer(gl.ARRAY_BUFFER, buf);
     gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, 3, -1, -1, 3]), gl.STATIC_DRAW);
-    const loc = gl.getAttribLocation(prog, 'a');
-    gl.enableVertexAttribArray(loc);
-    gl.vertexAttribPointer(loc, 2, gl.FLOAT, false, 0, 0);
+    gl.enableVertexAttribArray(0);
+    gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 0, 0);
 
-    const U = {};
-    ['uRes', 'uCell', 'uTree', 'uPos', 'uTgt', 'uRoll', 'uHue', 'uTime', 'uSkyTop', 'uSkyLow', 'uInk'].forEach((n) => { U[n] = gl.getUniformLocation(prog, n); });
+    // Phones keep the room in textures: a rough one that follows the camera while it moves, and a
+    // full-resolution one, filled in a band at a time once it stops, shown when complete.
+    function makeTarget(filter) {
+        const T = { tex: gl.createTexture(), fbo: gl.createFramebuffer(), w: 0, h: 0 };
+        gl.bindTexture(gl.TEXTURE_2D, T.tex);
+        for (const [k, v] of [[gl.TEXTURE_MIN_FILTER, filter], [gl.TEXTURE_MAG_FILTER, filter],
+                              [gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE], [gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE]]) gl.texParameteri(gl.TEXTURE_2D, k, v);
+        return T;
+    }
+    function sizeTarget(T, w, h) {
+        if (T.w === w && T.h === h) return false;
+        T.w = w;
+        T.h = h;
+        gl.bindTexture(gl.TEXTURE_2D, T.tex);
+        gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, w, h, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
+        gl.bindFramebuffer(gl.FRAMEBUFFER, T.fbo);
+        gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, T.tex, 0);
+        gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+        return true;
+    }
+    const rough = lite ? makeTarget(gl.LINEAR) : null, sharp = lite ? makeTarget(gl.NEAREST) : null;
+    let stale = lite, band = 0, sharpDone = false, roomTime = 0;   // stale: the rough room needs a redraw
 
     // One palette per gravity direction: sky top, sky low, ink, canopy hue shift.
     const hex = (h) => [1, 3, 5].map((i) => parseInt(h.slice(i, i + 2), 16) / 255);
@@ -570,9 +609,16 @@ void main() {
 
     function resize() {
         const dpr = Math.min(window.devicePixelRatio || 1, 2);
-        canvas.width = Math.max(1, Math.round(innerWidth * dpr * scale));
-        canvas.height = Math.max(1, Math.round(innerHeight * dpr * scale));
-        gl.viewport(0, 0, canvas.width, canvas.height);
+        // The canvas's own size, not the window's: a phone's address bar changes innerHeight, not this.
+        const cw = canvas.clientWidth * dpr, ch = canvas.clientHeight * dpr;
+        const size = (s) => [Math.max(1, Math.round(cw * s)), Math.max(1, Math.round(ch * s))];
+        // Phones show the finished frame at full resolution; there scale sets the rough room's.
+        const [w, h] = size(lite ? 1 : scale);
+        if (w !== canvas.width || h !== canvas.height) { canvas.width = w; canvas.height = h; }
+        if (lite) {
+            if (sizeTarget(sharp, w, h)) { band = 0; sharpDone = false; }
+            if (sizeTarget(rough, ...size(scale))) stale = true;
+        }
     }
 
     function palette(v) {
@@ -583,24 +629,70 @@ void main() {
         return [0, 1, 2, 3].map((k) => PALETTES[i][k].map((c, m) => c + (PALETTES[j][k][m] - c) * f));
     }
 
-    function draw() {
-        gl.uniform2f(U.uRes, canvas.width, canvas.height);
-        // Dither cells about one CSS pixel wide, in whole canvas pixels so the pattern stays regular.
-        gl.uniform1f(U.uCell, Math.max(1, Math.round(canvas.width / innerWidth)));
+    // Drifting leaves: position, spin and fade worked out once per frame here, not for every pixel.
+    const leafA = new Float32Array(4 * LEAVES), leafB = new Float32Array(4 * LEAVES);
+    const fract = (v) => v - Math.floor(v);
+    const ease = (a, b, v) => { const k = Math.min(1, Math.max(0, (v - a) / (b - a))); return k * k * (3 - 2 * k); };
+    const seeds = Array.from({ length: LEAVES }, (_, i) => [12.9898, 78.233, 37.719].map((m) => fract(Math.sin((i * 7.31 + 1.7) * m) * 43758.5453)));
+    function leaves(time) {
+        seeds.forEach(([hx, hy, hz], i) => {
+            const life = fract(time * (0.025 + 0.02 * hy) + hz);
+            const fade = ease(0, 0.12, life) * ease(1, 0.8, life);
+            leafA.set([(hx - 0.5) * 250 + 4 * Math.sin(time * 0.6 + hy * 6.3), 12 + life * 140,
+                       -160 + hy * 255 + 4 * Math.cos(time * 0.5 + hx * 6.3), fade * (0.75 + 0.25 * Math.sin(time * 3 + hz * 40))], 4 * i);
+            leafB.set([time * (0.6 + hx) + hz * 6.3, time * (0.4 + hy) + hx * 6.3, hx, fade], 4 * i);
+        });
+    }
+
+    // Returns whether a heavy pass ran (one that marches the room).
+    function draw(moving) {
         // Parallax: slide sideways (along the camera's right) and up with the mouse or tilt.
         const x = CAM.x - Math.cos(cur.yaw) * cur.px, z = CAM.z + Math.sin(cur.yaw) * cur.px;
         const y = CAM.y + cur.lift + cur.py, cp = Math.cos(cur.pitch);
-        gl.uniform3f(U.uPos, x, y, z);
-        gl.uniform3f(U.uTree, TREE[0], TREE[1], TREE[2]);
-        gl.uniform3f(U.uTgt, x + Math.sin(cur.yaw) * cp * 20, y + Math.sin(cur.pitch) * 20, z + Math.cos(cur.yaw) * cp * 20);
-        gl.uniform1f(U.uRoll, cur.roll);
         const [top, low, ink, hue] = palette(cur.pal);
-        gl.uniform3fv(U.uSkyTop, top);
-        gl.uniform3fv(U.uSkyLow, low);
-        gl.uniform3fv(U.uInk, ink);
-        gl.uniform1f(U.uHue, hue[0]);
-        gl.uniform1f(U.uTime, reduceMotion ? 0 : (performance.now() - t0) / 1000);
-        gl.drawArrays(gl.TRIANGLES, 0, 3);
+        const time = reduceMotion ? 0 : (performance.now() - t0) / 1000;
+        leaves(time);
+        const run = (U, T, rows, tm) => {
+            const w = T ? T.w : canvas.width, h = T ? T.h : canvas.height;
+            gl.bindFramebuffer(gl.FRAMEBUFFER, T ? T.fbo : null);
+            gl.viewport(0, 0, w, h);
+            if (rows) { gl.enable(gl.SCISSOR_TEST); gl.scissor(0, rows[0], w, rows[1]); }
+            gl.useProgram(U.prog);
+            gl.uniform2f(U.uRes, w, h);
+            gl.uniform1f(U.uCell, w / canvas.clientWidth);
+            gl.uniform3f(U.uPos, x, y, z);
+            gl.uniform3f(U.uTree, TREE[0], TREE[1], TREE[2]);
+            gl.uniform3f(U.uTgt, x + Math.sin(cur.yaw) * cp * 20, y + Math.sin(cur.pitch) * 20, z + Math.cos(cur.yaw) * cp * 20);
+            gl.uniform1f(U.uRoll, cur.roll);
+            gl.uniform3fv(U.uSkyTop, top);
+            gl.uniform3fv(U.uSkyLow, low);
+            gl.uniform3fv(U.uInk, ink);
+            gl.uniform1f(U.uHue, hue[0]);
+            gl.uniform1f(U.uTime, tm);
+            if (U.uLeafA) { gl.uniform4fv(U.uLeafA, leafA); gl.uniform4fv(U.uLeafB, leafB); }
+            gl.drawArrays(gl.TRIANGLES, 0, 3);
+            if (rows) gl.disable(gl.SCISSOR_TEST);
+        };
+        let heavy = !roomPass;
+        if (roomPass) {
+            if (moving || stale) {
+                run(roomPass, rough, null, time);
+                if (moving) { band = 0; sharpDone = false; }
+                stale = false;
+                heavy = true;
+            } else if (!sharpDone) {
+                // Still: sharpen a band at a time, each costing about what a rough frame does.
+                if (band === 0) roomTime = time;
+                const rows = Math.max(8, Math.ceil(rough.w * rough.h / sharp.w));
+                run(roomPass, sharp, [band, rows], roomTime);
+                band += rows;
+                sharpDone = band >= sharp.h;
+                heavy = true;
+            }
+            gl.bindTexture(gl.TEXTURE_2D, sharpDone ? sharp.tex : rough.tex);
+        }
+        run(finishPass, null, null, time);
+        return heavy;
     }
 
     // Ease toward the target; between moves keep a slow ambient shimmer at about 30 fps.
@@ -608,17 +700,18 @@ void main() {
     let ambient = !reduceMotion;
     // Add ?fps to the address for a small meter: frames per second, render size, GPU.
     const meter = /[?&]fps\b/.test(location.search) ? document.body.appendChild(document.createElement('div')) : null;
-    let draws = 0, meterAt = 0, gpu = '';
+    let draws = 0, rooms = 0, meterAt = 0, gpu = '';
     if (meter) {
         meter.style.cssText = 'position:fixed;left:6px;bottom:6px;z-index:99;font:11px/1.3 monospace;background:#fff;color:#000;padding:3px 6px;max-width:90vw';
         const ri = gl.getExtension('WEBGL_debug_renderer_info');
         gpu = ri ? gl.getParameter(ri.UNMASKED_RENDERER_WEBGL) : '';
     }
-    const gap = lite ? 66 : 32;     // ambient frame interval, ms
-    let raf = 0, last = 0, lastDraw = 0, slow = 0, fast = 0;
+    const gap = 32;                 // ambient frame interval, ms
+    let raf = 0, last = 0, lastDraw = 0, slow = 0, fast = 0, heavy = false;
     function frame(now) {
         raf = 0;
-        const dt = last ? Math.min(now - last, 100) : 16;
+        const span = last ? now - last : 16;     // how long the previous frame took
+        const dt = Math.min(span, 100);
         last = now;
         const k = reduceMotion ? 1 : 1 - Math.pow(0.0015, dt / 1000);
         let moving = false;
@@ -627,17 +720,22 @@ void main() {
             cur[key] += diff * k;
             if (Math.abs(diff) > 0.0005) moving = true;
         }
-        if (moving || now - lastDraw > gap) { draw(); lastDraw = now; draws++; }
-        if (meter && now - meterAt > 1000) {
-            meter.textContent = `${Math.round(draws * 1000 / (now - meterAt))} fps · ${canvas.width}×${canvas.height} · scale ${scale.toFixed(2)}${ambient ? '' : ' · still'} · ${gpu}`;
-            draws = 0; meterAt = now;
+        // Adapt resolution to keep the heavy pass smooth on slower GPUs: span is what the last one cost.
+        if (heavy) {
+            if (span > 40) { slow++; fast = 0; } else if (span < 14) { fast++; slow = 0; } else { slow = fast = 0; }
+            if (slow > 3 && scale > minScale) { scale = Math.max(minScale, scale * (span > 120 ? 0.7 : 0.85)); slow = 0; resize(); }
+            else if (slow > 8 && !roomPass) ambient = false;     // still slow at the lowest resolution: draw only when the view moves
+            if (fast > 90 && scale < maxScale) { scale = Math.min(maxScale, scale * 1.1); fast = 0; resize(); }
         }
-        // Adapt resolution to keep it smooth on slower GPUs.
-        if (dt > 40) { slow++; fast = 0; } else if (dt < 14) { fast++; slow = 0; } else { slow = fast = 0; }
-        if (slow > 3 && scale > minScale) { scale = Math.max(minScale, scale * (dt > 120 ? 0.7 : 0.85)); slow = 0; resize(); }
-        else if (slow > 8) ambient = false;     // still slow at the lowest resolution: draw only when the view moves
-        if (fast > 90 && scale < maxScale) { scale = Math.min(maxScale, scale * 1.1); fast = 0; resize(); }
-        if ((moving || ambient) && !document.hidden) raf = requestAnimationFrame(frame);
+        heavy = false;
+        const sharpening = roomPass && !sharpDone;
+        if (moving || stale || sharpening || now - lastDraw > gap) { heavy = draw(moving); lastDraw = now; draws++; if (heavy) rooms++; }
+        if (meter && now - meterAt > 1000) {
+            const per = (n) => Math.round(n * 1000 / (now - meterAt));
+            meter.textContent = `${per(draws)} fps${roomPass ? ` (room ${per(rooms)})` : ''} · ${canvas.width}×${canvas.height} · scale ${scale.toFixed(2)}${roomPass ? (sharpDone ? ' · sharp' : ' · rough') : ''}${ambient ? '' : ' · still'} · ${gpu}`;
+            draws = rooms = 0; meterAt = now;
+        }
+        if ((moving || ambient || sharpening) && !document.hidden) raf = requestAnimationFrame(frame);
         else last = 0;
     }
     function kick() { if (!raf) raf = requestAnimationFrame(frame); }
@@ -645,10 +743,11 @@ void main() {
     function updateTarget() {
         // Scrolling rises and tips the view down toward the floor; mouse or tilt looks around.
         const progress = window.scrollY / Math.max(1, document.documentElement.scrollHeight - innerHeight);
-        const portrait = Math.max(0, 1 - innerWidth / innerHeight);
+
         // Wide screens use a longer lens (FOCAL in the shader), so step back from the tree.
         // Phones step back too, with a wider lens, so both trees fit side by side.
-        const aspect = innerWidth / innerHeight;
+        const aspect = canvas.clientWidth / Math.max(1, canvas.clientHeight);   // steady while the address bar slides
+        const portrait = Math.max(0, 1 - aspect);
         const wide = Math.min(1, Math.max(0, (aspect - 0.8) / 0.7));
         const narrow = Math.min(1, Math.max(0, (0.8 - aspect) / 0.35));
         CAM.x = 40 + 20 * wide + 20 * narrow;
@@ -678,7 +777,10 @@ void main() {
             if (e.beta == null || e.gamma == null) return;
             if (!base) base = { b: e.beta, g: e.gamma };
             const clamp = (v) => Math.max(-1, Math.min(1, v));
-            look = { x: clamp((e.gamma - base.g) / 25), y: clamp(-(e.beta - base.b) / 25) };
+            const next = { x: clamp((e.gamma - base.g) / 25), y: clamp(-(e.beta - base.b) / 25) };
+            // Ignore hand tremor (about a degree): every change moves the camera and redraws the room.
+            if (Math.abs(next.x - look.x) < 0.04 && Math.abs(next.y - look.y) < 0.04) return;
+            look = next;
             updateTarget();
             kick();
         };
