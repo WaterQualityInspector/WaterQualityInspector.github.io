@@ -737,7 +737,10 @@ void main() { gl_FragColor = vec4(softLook(uSoft, gl_FragCoord.xy / uRes, uSoftR
     };
     const sameCam = (a, b) => !!a && !!b && Math.abs(a.roll - b.roll) < 1e-5
         && [0, 1, 2].every((i) => Math.abs(a.pos[i] - b.pos[i]) < 1e-4 && Math.abs(a.tgt[i] - b.tgt[i]) < 1e-4);
-    let stale = lite, band = 0, sharpDone = false, sharpAt = 0, roomTime = 0;   // stale: the rough room needs a redraw
+    let stale = lite, band = 0, sharpDone = false, sharpAt = 0;   // stale: the rough room needs a redraw
+    // The room pass always draws at one moment: the canopy's color cycle, the sky's sheen and the tumbling shapes
+    // outside change with time, and phones redraw the room only for a new sharp frame, so each one jumped ahead.
+    const ROOM_TIME = 0;
     const FADE = 1000;     // ms for the sharp room to fade in over the soft one
 
     // One palette per gravity direction: sky top, sky low, ink, canopy hue shift.
@@ -860,8 +863,7 @@ void main() { gl_FragColor = vec4(softLook(uSoft, gl_FragCoord.xy / uRes, uSoftR
             const landing = moving && warp && steady && left < 10 && Math.abs(dest.pal - cur.pal) < 0.002;
             const sharpen = landing || (!moving && !stale);
             if (moving || stale) {
-                // Rough at the sharp frame's room time, so the two match where they meet.
-                run(roomPass, rough, null, roomTime);
+                run(roomPass, rough, null, ROOM_TIME);
                 if (moving && !landing) { band = 0; sharpDone = false; }
                 stale = false;
                 heavy = true;
@@ -873,10 +875,10 @@ void main() { gl_FragColor = vec4(softLook(uSoft, gl_FragCoord.xy / uRes, uSoftR
                 if (!sharpDone) {
                     // Sharpen a band at a time into the spare frame, each band costing about a rough frame, but no
                     // less than a tenth of the screen: the view is (nearly) still, so slower frames don't show.
-                    if (band === 0) { roomTime = time; back.cam = destCam; }
+                    if (band === 0) back.cam = destCam;
                     const rows = Math.max(8, Math.ceil(Math.max(rough.w * rough.h, 0.1 * back.w * back.h) / back.w));
                     view = destCam;
-                    run(roomPass, back, [band, rows], roomTime);
+                    run(roomPass, back, [band, rows], ROOM_TIME);
                     view = cam;
                     band += rows;
                     sharpDone = band >= back.h;
