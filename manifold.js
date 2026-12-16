@@ -328,7 +328,7 @@ float sunAir(vec3 p) {
     if (w.x < 0.0 || w.x > RH || abs(w.y) > RZ) return 0.0;
     float h = hash1(vec3(floor(w / GRID + 0.5), 5.0));
     vec2 g = abs(fract(w / GRID + 0.5) - 0.5) * GRID;
-    return smoothstep(0.6, 2.5, min(g.x, g.y)) * (0.06 + 0.94 * smoothstep(0.8, 0.92, h));
+    return smoothstep(0.6, 2.5, min(g.x, g.y)) * (0.04 + 0.96 * smoothstep(0.72, 0.88, h));
 }
 
 // Soft shadow of the tree only, marched just where the sun ray passes through the tree's box.
@@ -553,7 +553,7 @@ void main() {
     float shaft = 0.0;
     for (int i = 0; i < SHAFTS; i++) shaft += sunAir(ro + rd * ((float(i) + jit) / float(SHAFTS) * tIn));
     shaft *= (1.0 - exp(-tIn * 0.003)) / float(SHAFTS);
-    col += sunC * shaft * (0.3 + 0.7 * pow(max(dot(rd, SUN), 0.0), 6.0)) * (t > tExit ? 0.3 : 1.1);
+    col += sunC * shaft * (0.3 + 0.7 * pow(max(dot(rd, SUN), 0.0), 6.0)) * (t > tExit ? 0.3 : 3.4);
 #else
     vec2 suv = gl_FragCoord.xy / uRes;
     vec4 sc = texture2D(uScene, suv);
