@@ -634,8 +634,8 @@ void main() {
     // Phones keep the room in textures: a rough one that follows the camera while it moves, and two
     // full-resolution ones, each filled a band at a time once the view stops. The newest finished one
     // is shown while still, and warped to the moving view (with the rough one filling gaps) while not.
-    function makeTarget(filter) {
-        const T = { tex: gl.createTexture(), fbo: gl.createFramebuffer(), w: 0, h: 0 };
+    function makeTarget(filter, type = gl.UNSIGNED_BYTE) {
+        const T = { tex: gl.createTexture(), fbo: gl.createFramebuffer(), w: 0, h: 0, type };
         gl.bindTexture(gl.TEXTURE_2D, T.tex);
         for (const [k, v] of [[gl.TEXTURE_MIN_FILTER, filter], [gl.TEXTURE_MAG_FILTER, filter],
                               [gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE], [gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE]]) gl.texParameteri(gl.TEXTURE_2D, k, v);
@@ -646,13 +646,28 @@ void main() {
         T.w = w;
         T.h = h;
         gl.bindTexture(gl.TEXTURE_2D, T.tex);
-        gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, w, h, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
+        gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, w, h, 0, gl.RGBA, T.type, null);
         gl.bindFramebuffer(gl.FRAMEBUFFER, T.fbo);
         gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, T.tex, 0);
         gl.bindFramebuffer(gl.FRAMEBUFFER, null);
         return true;
     }
-    const rough = lite ? makeTarget(gl.LINEAR) : null, sharps = lite ? [makeTarget(gl.NEAREST), makeTarget(gl.NEAREST)] : null;
+    // Warping needs the sharp frames' distance in half floats: 8 bits leave steps that show as stripes
+    // once the view moves. Without them, phones show the rough frame while moving instead.
+    const half = lite && gl.getExtension('OES_texture_half_float');
+    let warp = false;
+    if (half) {
+        gl.getExtension('EXT_color_buffer_half_float');
+        const probe = makeTarget(gl.NEAREST, half.HALF_FLOAT_OES);
+        sizeTarget(probe, 4, 4);
+        gl.bindFramebuffer(gl.FRAMEBUFFER, probe.fbo);
+        warp = gl.checkFramebufferStatus(gl.FRAMEBUFFER) === gl.FRAMEBUFFER_COMPLETE;
+        gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+        gl.deleteFramebuffer(probe.fbo);
+        gl.deleteTexture(probe.tex);
+    }
+    const sharpType = warp ? half.HALF_FLOAT_OES : gl.UNSIGNED_BYTE;
+    const rough = lite ? makeTarget(gl.LINEAR) : null, sharps = lite ? [makeTarget(gl.NEAREST, sharpType), makeTarget(gl.NEAREST, sharpType)] : null;
     let front = null, prev = null;   // newest finished sharp frame, and the one before it while that fades in
     let stale = lite, band = 0, sharpDone = false, sharpAt = 0, roomTime = 0;   // stale: the rough room needs a redraw
     const FADE = 500;      // ms for the sharp room to fade in over the rough one
@@ -776,7 +791,7 @@ void main() {
             // Fade in a finished frame over the previous one warped to this view; once it is in, show it as is.
             const f = Math.min(1, (performance.now() - sharpAt) / FADE);
             fade = sharpDone && front ? f * f * (3 - 2 * f) : 0;
-            hist = sharpDone ? (f < 1 ? prev : null) : front;
+            hist = !warp ? null : sharpDone ? (f < 1 ? prev : null) : front;
             gl.activeTexture(gl.TEXTURE2);
             gl.bindTexture(gl.TEXTURE_2D, hist ? hist.tex : rough.tex);
             gl.activeTexture(gl.TEXTURE1);
@@ -825,7 +840,7 @@ void main() {
         if (moving || stale || sharpening || now - lastDraw > gap) { heavy = draw(moving); lastDraw = now; draws++; if (heavy) rooms++; }
         if (meter && now - meterAt > 1000) {
             const per = (n) => Math.round(n * 1000 / (now - meterAt));
-            meter.textContent = `${per(draws)} fps${roomPass ? ` (room ${per(rooms)})` : ''} · ${canvas.width}×${canvas.height} · scale ${scale.toFixed(2)}${roomPass ? (sharpDone ? ' · sharp' : ' · rough') : ''}${ambient ? '' : ' · still'} · ${gpu}`;
+            meter.textContent = `${per(draws)} fps${roomPass ? ` (room ${per(rooms)})` : ''} · ${canvas.width}×${canvas.height} · scale ${scale.toFixed(2)}${roomPass ? (sharpDone ? ' · sharp' : ' · rough') + (warp ? '' : ' · no warp') : ''}${ambient ? '' : ' · still'} · ${gpu}`;
             draws = rooms = 0; meterAt = now;
         }
         if ((moving || ambient || sharpening) && !document.hidden) raf = requestAnimationFrame(frame);
