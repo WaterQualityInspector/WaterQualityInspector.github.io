@@ -34,6 +34,17 @@ vec3 dither(vec3 c, float cell) { return floor(c * DITHER + bayer8(gl_FragCoord.
 vec3 softUp(sampler2D s, vec2 uv, vec2 res) {   // four bilinear taps a texel apart: smooth, a little blurred
     vec2 e = 1.0 / res;
     return 0.25 * (texture2D(s, uv + e).rgb + texture2D(s, uv - e).rgb + texture2D(s, uv + vec2(e.x, -e.y)).rgb + texture2D(s, uv - vec2(e.x, -e.y)).rgb);
+}
+// The look while the view moves or sharpens, so it reads as a style: a coarser print of the soft frame,
+// with half the color levels' worth of dither on cells twice the size, and red and blue a little out of
+// register toward the edges. Settling refines it into the fine print.
+vec3 softLook(sampler2D s, vec2 uv, vec2 res, float cell) {
+    vec3 c = softUp(s, uv, res);
+    vec2 f = (uv - 0.5) * 4.0 / res;   // the fringe: about two texels at the screen's edge
+    c.r = mix(c.r, texture2D(s, uv + f).r, 0.8);
+    c.b = mix(c.b, texture2D(s, uv - f).b, 0.8);
+    float lv = floor(DITHER * 0.6);
+    return floor(c * lv + bayer8(gl_FragCoord.xy / (2.0 * max(1.0, floor(cell + 0.5))))) / lv;
 }`;
     const FRAG = (pass) => `
 precision highp float;
@@ -619,8 +630,8 @@ void main() {
     col *= mix(vec3(0.93, 0.95, 1.08), vec3(1.06, 1.0, 0.92), smoothstep(0.1, 0.9, lum));
     // Ordered dither to a few levels per channel: gradients turn into a fine printed pattern.
 #if PASS == 2
-    col = mix(col, softUp(uSoft, suv, uSoftRes), uSoftMix);   // the last soft frame, fading out as the sharp one fades in
-    if (uDither > 0.5) col = dither(col, uCell);
+    // Drawing the soft frame: no dither (the upscale pass prints it). Otherwise fade out of the last soft frame.
+    if (uDither > 0.5) col = mix(dither(col, uCell), softLook(uSoft, suv, uSoftRes, uCell), uSoftMix);
 #else
     col = dither(col, uCell);
 #endif
@@ -637,7 +648,7 @@ uniform sampler2D uSoft;
 uniform vec2 uRes, uSoftRes;
 uniform float uCell;
 ${SHARED}
-void main() { gl_FragColor = vec4(dither(softUp(uSoft, gl_FragCoord.xy / uRes, uSoftRes), uCell), 1.0); }`;
+void main() { gl_FragColor = vec4(softLook(uSoft, gl_FragCoord.xy / uRes, uSoftRes, uCell), 1.0); }`;
 
     function compile(type, src) {
         const s = gl.createShader(type);
@@ -717,7 +728,7 @@ void main() { gl_FragColor = vec4(dither(softUp(uSoft, gl_FragCoord.xy / uRes, u
     let front = null, prev = null;   // newest finished sharp frame, and the one before it while that fades in
     let lastCam = null;              // the view of the last frame shown, for motion blur
     let stale = lite, band = 0, sharpDone = false, sharpAt = 0, roomTime = 0;   // stale: the rough room needs a redraw
-    const FADE = 500;      // ms for the sharp room to fade in over the rough one
+    const FADE = 1000;     // ms for the sharp room to fade in over the soft one
 
     // One palette per gravity direction: sky top, sky low, ink, canopy hue shift.
     const hex = (h) => [1, 3, 5].map((i) => parseInt(h.slice(i, i + 2), 16) / 255);
@@ -734,7 +745,7 @@ void main() { gl_FragColor = vec4(dither(softUp(uSoft, gl_FragCoord.xy / uRes, u
     const cur = Object.assign({}, target);
     let look = { x: 0, y: 0 };      // mouse or tilt, -1..1
     let tiltGoal = null;            // where tilt wants look to be; look glides there slowly
-    const TILT_HALF = 1100;         // ms for the tilt glide to close half the remaining gap
+    const TILT_HALF = 750;          // ms for the tilt glide to close half the remaining gap
     let scale = lite ? 0.4 : 0.75;
     // Behind the reused sharp frame and the soft half-size finish the rough frame barely shows: let it go lower, for frames.
     const maxScale = lite ? 0.6 : 1.0, minScale = lite ? (warp ? 0.12 : 0.18) : 0.3;
@@ -972,9 +983,9 @@ void main() { gl_FragColor = vec4(dither(softUp(uSoft, gl_FragCoord.xy / uRes, u
             if (motionBtn && !reduceMotion) motionBtn.hidden = true;
         }
         const next = { x: -follow('g', e.gamma), y: follow('b', e.beta) };
-        // Ignore changes under about 3 degrees: hand tremor would keep moving the camera and redrawing the room.
+        // Ignore changes under about 5 degrees: hand tremor would keep moving the camera and redrawing the room.
         const from = tiltGoal || look;
-        if (Math.abs(next.x - from.x) < 3 / RANGE && Math.abs(next.y - from.y) < 3 / RANGE) return;
+        if (Math.abs(next.x - from.x) < 5 / RANGE && Math.abs(next.y - from.y) < 5 / RANGE) return;
         tiltGoal = next;   // frame() glides look there
         kick();
     };
