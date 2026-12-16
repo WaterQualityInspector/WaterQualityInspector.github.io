@@ -106,7 +106,10 @@ float hash1(vec3 n) {
 
 // Stair-stepped branching tree: each level splits in two and turns 90 degrees.
 // Every branch gets its own id, which jitters its length and scatters its cubes.
-float tree(vec3 p) {
+// lean: the small hanging tree, far at the back, gets fewer canopy cubes (2 per joint, 3 per tip).
+// skip: each cube cluster lies inside a box (worst case over the hash, checked in JS). Farther than skip
+// from that box, or farther than a cube already found, the box's distance stands in for the cluster's.
+float tree(vec3 p, bool lean, float skip) {
     dTree = box(p - vec3(0.0, 6.0, 0.0), vec3(0.8, 6.0, 0.8));
     dLeaf = 1e9;
     vec3 q = p - vec3(0.0, 12.0, 0.0);
@@ -130,7 +133,13 @@ float tree(vec3 p) {
         dTree = min(dTree, box(q - vec3(al, hl * 0.75, 0.0), vec3(w, hl * 0.25 + w, w)));
         q -= vec3(al, hl, 0.0);
         if (i > 1) {
-            for (int j = 0; j < 4; j++) {
+            float R = 3.22 * s;
+            vec3 lo = vec3(max(-R, -0.95 * al), 1.4 * w, max(-R, -0.95 * pA));
+            vec3 hi = vec3(max(R, 3.9 * s - 0.95 * al), 2.77 * s + 1.4 * w, max(R, 3.9 * s - 0.95 * pA));
+            float bc = box(q - (lo + hi) * 0.5, (hi - lo) * 0.5);
+            if (bc > min(skip, dLeaf)) dLeaf = min(dLeaf, bc);
+            else for (int j = 0; j < 4; j++) {
+                if (lean && j > 1) break;
                 vec3 c = hash3(id * 3.1 + float(j) * 5.7 + float(i));
                 // k trades size for reach: big cubes sit in the middle, small ones poke out past them,
                 // so the cluster's outer surface steps in and out instead of showing a few flat faces.
@@ -147,7 +156,13 @@ float tree(vec3 p) {
         q = q.zyx;
         a *= 0.68; h *= 0.8; w *= 0.72; s *= 0.82;
     }
-    for (int j = 0; j < 5; j++) {
+    float R = 2.83 * s;
+    vec3 lo = vec3(max(-R, -0.95 * pB), -2.8 * s, max(-R, -0.95 * pA));
+    vec3 hi = vec3(max(R, 4.55 * s - 0.95 * pB), 4.8 * s, max(R, 4.55 * s - 0.95 * pA));
+    float bc = box(q - (lo + hi) * 0.5, (hi - lo) * 0.5);
+    if (bc > min(skip, dLeaf)) dLeaf = min(dLeaf, bc);
+    else for (int j = 0; j < 5; j++) {
+        if (lean && j > 2) break;
         vec3 c = hash3(id * 7.3 + float(j) * 2.9);
         float k = fract(c.x * 31.7 + c.z * 17.3);   // size for reach, as in the joint clusters
         vec3 sz = s * 1.25 * (1.3 - 0.6 * k) * (0.8 + 0.6 * c.yzx);
@@ -277,7 +292,7 @@ float map(vec3 p) {
     dTree = 1e9; dLeaf = 1e9;
     if (tr < 4.0) {
         float sc = inG ? MINI : TREE_SCALE;
-        tr = tree((inG ? gs : rs) - vec3(0.0, 1.0, 0.0)) * sc;
+        tr = tree((inG ? gs : rs) - vec3(0.0, 1.0, 0.0), inG, 1.0) * sc;   // exact within creaseAt's probes (<= 0.9 here)
         dTree *= sc;
         dLeaf *= sc;
     }
@@ -327,7 +342,8 @@ float treeShadow(vec3 p) {
     float res = 1.0, t = t0;
     for (int i = 0; i < TSHADOW; i++) {
         vec3 rs = ((p + SUN * t - uTree) / TREE_SCALE).zyx;
-        float d = tree(rs - vec3(0.0, 1.0, 0.0)) * TREE_SCALE;
+        // A box at least 16 away and past t / 14 changes neither the step (capped at 16) nor res (14 d / t >= 1).
+        float d = tree(rs - vec3(0.0, 1.0, 0.0), false, max(16.0, t / 14.0) / TREE_SCALE) * TREE_SCALE;
         res = min(res, 14.0 * d / t);
         t += clamp(d, TSHADOW_MIN, 16.0);
         if (res < 0.02 || t > t1) break;
