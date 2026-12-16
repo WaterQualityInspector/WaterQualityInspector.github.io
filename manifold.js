@@ -767,7 +767,7 @@ void main() { gl_FragColor = vec4(softLook(uSoft, gl_FragCoord.xy / uRes, uSoftR
     let stale = lite, band = 0, sharpDone = false, sharpAt = 0;   // stale: the rough room needs a redraw
     // Phones: a move away from the still, sharp frame first fades the dithered look in over LEAD ms, with the
     // camera held, so the sharp frame never drops to the dithered one in a single frame.
-    const LEAD = 250;
+    const LEAD = 75;
     let leadAt = 0, lastShown = false, lastSoftMix = 1;
     // The room pass always draws at one moment: the canopy's color cycle, the sky's sheen and the tumbling shapes
     // outside change with time, and phones redraw the room only for a new sharp frame, so each one jumped ahead.
