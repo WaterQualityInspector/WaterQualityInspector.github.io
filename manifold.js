@@ -119,7 +119,9 @@ float tree(vec3 p) {
         q.x = abs(q.x);
         vec3 r = hash3(id + float(i) * 17.0);
         float al = a * (0.8 + 0.4 * r.x);
-        float hl = h * (0.75 + 0.5 * r.y);
+        // Climb: +-25% at the trunk's split, wider each level after (to +-70%), so neighboring clusters sit
+        // at different heights. The sibling bound above allows 6.25 h; the most this can reach is about 4.2 h.
+        float hl = h * (1.0 + (0.5 + 0.3 * float(i)) * (r.y - 0.5));
         // Each branch climbs in two stair steps: out, up, out, up.
         dTree = min(dTree, box(q - vec3(al * 0.25, 0.0, 0.0), vec3(al * 0.25 + w, w, w)));
         dTree = min(dTree, box(q - vec3(al * 0.5, hl * 0.25, 0.0), vec3(w, hl * 0.25 + w, w)));
@@ -144,7 +146,7 @@ float tree(vec3 p) {
     for (int j = 0; j < 4; j++) {
         vec3 c = hash3(id * 7.3 + float(j) * 2.9);
         vec3 sz = s * (0.8 + 0.6 * c.yzx);
-        vec3 off = vec3(c.x - 0.5, c.y * 0.8, c.z - 0.5) * s * 1.8;
+        vec3 off = vec3(c.x - 0.5, c.y * 1.2 - 0.25, c.z - 0.5) * s * 1.8;   // tip clusters a little lower or higher
         off.x = max(off.x, sz.x - pB * 0.95);
         off.z = max(off.z, sz.z - pA * 0.95);
         dLeaf = min(dLeaf, box(q - off, sz));
