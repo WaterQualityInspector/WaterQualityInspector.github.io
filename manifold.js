@@ -745,7 +745,7 @@ void main() { gl_FragColor = vec4(softLook(uSoft, gl_FragCoord.xy / uRes, uSoftR
     const cur = Object.assign({}, target);
     let look = { x: 0, y: 0 };      // mouse or tilt, -1..1
     let tiltGoal = null;            // where tilt wants look to be; look glides there slowly
-    const TILT_HALF = 750;          // ms for the tilt glide to close half the remaining gap
+    const TILT_HALF = 450;          // ms for the tilt glide to close half the remaining gap
     let scale = lite ? 0.4 : 0.75;
     // Behind the reused sharp frame and the soft half-size finish the rough frame barely shows: let it go lower, for frames.
     const maxScale = lite ? 0.6 : 1.0, minScale = lite ? (warp ? 0.12 : 0.18) : 0.3;
