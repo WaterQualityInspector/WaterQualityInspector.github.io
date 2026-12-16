@@ -846,10 +846,10 @@ void main() { gl_FragColor = vec4(softLook(uSoft, gl_FragCoord.xy / uRes, uSoftR
                 heavy = true;
             } else if (!sharpDone) {
                 // Still: sharpen a band at a time into the spare frame, each band costing about a rough frame,
-                // but no smaller than a 0.25-scale one, so a low rough resolution doesn't slow the sharpening.
+                // but no less than a tenth of the screen: the view is still, so slower frames don't show.
                 const back = sharps[front === sharps[0] ? 1 : 0];
                 if (band === 0) { roomTime = time; back.cam = cam; }
-                const rows = Math.max(8, Math.ceil(Math.max(rough.w * rough.h, 0.0625 * back.w * back.h) / back.w));
+                const rows = Math.max(8, Math.ceil(Math.max(rough.w * rough.h, 0.1 * back.w * back.h) / back.w));
                 run(roomPass, back, [band, rows], roomTime);
                 band += rows;
                 sharpDone = band >= back.h;
@@ -907,7 +907,9 @@ void main() { gl_FragColor = vec4(softLook(uSoft, gl_FragCoord.xy / uRes, uSoftR
         let moving = false;
         if (tiltGoal) {
             const dx = tiltGoal.x - look.x, dy = tiltGoal.y - look.y;
-            if (Math.abs(dx) > 0.003 || Math.abs(dy) > 0.003) {
+            // Within half a degree, jump to the goal: the glide's tail would creep for over a second, holding
+            // off the sharp frame, and the camera's own easing below smooths the last step.
+            if (Math.abs(dx) > 0.02 || Math.abs(dy) > 0.02) {
                 const kt = 1 - Math.pow(0.5, dt / TILT_HALF);
                 look = { x: look.x + dx * kt, y: look.y + dy * kt };
                 moving = true;
@@ -916,8 +918,8 @@ void main() { gl_FragColor = vec4(softLook(uSoft, gl_FragCoord.xy / uRes, uSoftR
         }
         for (const key of ['yaw', 'pitch', 'lift', 'roll', 'pal', 'px', 'py']) {
             const diff = target[key] - cur[key];
-            cur[key] += diff * k;
-            if (Math.abs(diff) > 0.0005) moving = true;
+            // Under about half a pixel, land: the camera counts as still and the sharp frame can start.
+            if (Math.abs(diff) > 0.002) { cur[key] += diff * k; moving = true; } else cur[key] = target[key];
         }
         // Adapt resolution to keep the heavy pass smooth on slower GPUs: span is what the last one cost.
         if (heavy === true) {
